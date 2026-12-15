@@ -11,21 +11,19 @@ public:
     MetalLayerHandle() = default;
     MetalLayerHandle(MTL::Device* device, const Vector2i& size, bool mainWindow);
 
-    ~MetalLayerHandle();
-
     void Resize(const Vector2i& size);
 
     bool AcquireDrawable();
 
     void PresentDrawable(MTL::CommandBuffer* commandBuffer);
 
-    CA::MetalLayer* GetLayer() const { return m_layer; }
+    CA::MetalLayer* GetLayer() const { return m_layer.get(); }
 
     CA::MetalDrawable* GetDrawable() const { return m_drawable; }
 
 private:
-    CA::MetalLayer* m_layer = nullptr;
-    float m_layerScaleX, m_layerScaleY;
+    NS::SharedPtr<CA::MetalLayer> m_layer;
+    float m_layerScaleX = 1.0f, m_layerScaleY = 1.0f;
 
     CA::MetalDrawable* m_drawable = nullptr;
 };

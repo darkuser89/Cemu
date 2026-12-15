@@ -7,16 +7,11 @@ MetalLayerHandle::MetalLayerHandle(MTL::Device* device, const Vector2i& size, bo
 {
     const auto& windowInfo = (mainWindow ? WindowSystem::GetWindowInfo().window_main : WindowSystem::GetWindowInfo().window_pad);
 
-    m_layer = (CA::MetalLayer*)CreateMetalLayer(windowInfo.surface, m_layerScaleX, m_layerScaleY);
+    // The backing layer belongs to its NSView; retain an independent reference for this handle.
+    m_layer = NS::RetainPtr((CA::MetalLayer*)CreateMetalLayer(windowInfo.surface, m_layerScaleX, m_layerScaleY));
     m_layer->setDevice(device);
     m_layer->setDrawableSize(CGSize{(float)size.x * m_layerScaleX, (float)size.y * m_layerScaleY});
     m_layer->setFramebufferOnly(true);
-}
-
-MetalLayerHandle::~MetalLayerHandle()
-{
-    if (m_layer)
-        m_layer->release();
 }
 
 void MetalLayerHandle::Resize(const Vector2i& size)

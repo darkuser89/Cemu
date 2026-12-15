@@ -11,6 +11,7 @@ void* CreateMetalLayer(void* handle, float& scaleX, float& scaleY)
 	childView.wantsLayer = YES;
 
 	[view addSubview:childView];
+	[childView release]; // The parent view now owns the child.
 
 	const NSRect points = [childView frame];
     const NSRect pixels = [childView convertRectToBacking:points];
