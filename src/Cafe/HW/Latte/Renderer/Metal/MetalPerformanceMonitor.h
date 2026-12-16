@@ -29,6 +29,8 @@ public:
                 m_gpuFile = std::fopen((std::string(path) + ".gpu.csv").c_str(), "w");
                 m_archiveFile = std::fopen((std::string(path) + ".archives.csv").c_str(), "w");
                 m_copyFile = std::fopen((std::string(path) + ".copies.csv").c_str(), "w");
+                m_drawableFile = std::fopen((std::string(path) + ".drawables.csv").c_str(), "w");
+                m_overlayFile = std::fopen((std::string(path) + ".overlays.csv").c_str(), "w");
             }
         }
         if (m_traceFile)
@@ -39,6 +41,10 @@ public:
             std::fputs("frame,loaded,written,lookup_requests,hits,failures,disk_bytes\n", m_archiveFile);
         if (m_copyFile)
             std::fputs("submission,buffer_copies,elided_upload_barriers\n", m_copyFile);
+        if (m_drawableFile)
+            std::fputs("frame,submission,pending_draws,encoder_type,main_window,native,acquired,cpu_acquire_ms\n", m_drawableFile);
+        if (m_overlayFile)
+            std::fputs("frame,command_lists,vertices,indices\n", m_overlayFile);
     }
     ~MetalPerformanceMonitor()
     {
@@ -50,11 +56,28 @@ public:
             std::fclose(m_archiveFile);
         if (m_copyFile)
             std::fclose(m_copyFile);
+        if (m_drawableFile)
+            std::fclose(m_drawableFile);
+        if (m_overlayFile)
+            std::fclose(m_overlayFile);
     }
     MetalPerformanceMonitor(const MetalPerformanceMonitor&) = delete;
     MetalPerformanceMonitor& operator=(const MetalPerformanceMonitor&) = delete;
 
     bool IsTracing() const { return m_traceFile != nullptr; }
+    void RecordOverlay(int lists, int vertices, int indices)
+    {
+        if (!m_overlayFile) return;
+        fmt::print(m_overlayFile, "{},{},{},{}\n", m_frame + 1, lists, vertices, indices);
+        std::fflush(m_overlayFile);
+    }
+    void RecordDrawableAcquire(uint64 ticket, uint32 pendingDraws, uint32 encoderType, bool mainWindow, bool native, bool acquired, double milliseconds)
+    {
+        if (!m_drawableFile) return;
+        fmt::print(m_drawableFile, "{},{},{},{},{},{},{},{:.6f}\n", m_frame + 1, ticket, pendingDraws, encoderType,
+            mainWindow ? 1 : 0, native ? 1 : 0, acquired ? 1 : 0, milliseconds);
+        std::fflush(m_drawableFile);
+    }
     void RecordCopies(uint64 ticket, uint64 copies, uint64 elided)
     {
         if (!m_copyFile) return;
@@ -108,6 +131,8 @@ private:
     std::FILE* m_gpuFile = nullptr;
     std::FILE* m_archiveFile = nullptr;
     std::FILE* m_copyFile = nullptr;
+    std::FILE* m_drawableFile = nullptr;
+    std::FILE* m_overlayFile = nullptr;
     Clock::time_point m_start = Clock::now();
     Clock::time_point m_previous = m_start;
     uint64 m_frame = 0;

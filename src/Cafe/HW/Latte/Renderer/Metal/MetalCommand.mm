@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <cstring>
 #include <cstdlib>
@@ -28,6 +29,59 @@ bool NeedsDepthPlaneCopy(MTLPixelFormat source, MTLPixelFormat target)
 }
 struct Slot;
 struct CompletionOrder;
+struct PassSample
+{
+    const char* type;
+    size_t width, height;
+};
+struct PassTrace
+{
+    FILE* file;
+    uint64_t frequency;
+    uint32_t heapAttempts = 0;
+    MTL4TimestampGranularity granularity;
+    MTLRenderStages renderStage = MTLRenderStageFragment;
+    std::mutex mutex;
+    PassTrace(const char* path, id<MTLDevice> device)
+        : file(std::fopen(path, "w")), frequency([device queryTimestampFrequency]),
+          granularity(std::getenv("CEMUX_METAL_PASS_PRECISE") ? MTL4TimestampGranularityPrecise : MTL4TimestampGranularityRelaxed)
+    {
+        if (const char* stage = std::getenv("CEMUX_METAL_PASS_STAGE"))
+        {
+            if (std::strcmp(stage, "vertex") == 0) renderStage = MTLRenderStageVertex;
+            else if (std::strcmp(stage, "object") == 0) renderStage = MTLRenderStageObject;
+            else if (std::strcmp(stage, "mesh") == 0) renderStage = MTLRenderStageMesh;
+        }
+        if (file)
+            std::fputs("submission,pass,type,width,height,render_stage,start_tick,end_tick,ticks_per_second,precise,valid,skipped_passes\n", file);
+    }
+    ~PassTrace() { if (file) std::fclose(file); }
+    void Write(uint64_t ticket, const std::vector<PassSample>& samples, id<MTL4CounterHeap> heap, bool success, size_t skipped)
+    {
+        if (samples.empty() && !skipped) return;
+        NSData* data = success && !samples.empty() ? [heap resolveCounterRange:NSMakeRange(0, samples.size() * 2)] : nil;
+        const auto* entries = static_cast<const MTL4TimestampHeapEntry*>(data.bytes);
+        const bool resolved = data && data.length == samples.size() * 2 * sizeof(MTL4TimestampHeapEntry);
+        std::lock_guard lock(mutex);
+        for (size_t i = 0; i < samples.size(); ++i)
+        {
+            uint64_t start = resolved ? entries[i * 2].timestamp : 0;
+            uint64_t end = resolved ? entries[i * 2 + 1].timestamp : 0;
+            const auto& sample = samples[i];
+            std::fprintf(file, "%llu,%zu,%s,%zu,%zu,%lu,%llu,%llu,%llu,%d,%d,0\n",
+                static_cast<unsigned long long>(ticket), i, sample.type, sample.width, sample.height,
+                std::strcmp(sample.type, "render") == 0 ? static_cast<unsigned long>(renderStage) : 0ul,
+                static_cast<unsigned long long>(start), static_cast<unsigned long long>(end),
+                static_cast<unsigned long long>(frequency), granularity == MTL4TimestampGranularityPrecise,
+                resolved && start && end >= start && frequency);
+        }
+        if (skipped)
+            std::fprintf(file, "%llu,%zu,unprofiled,0,0,0,0,0,%llu,%d,0,%zu\n",
+                static_cast<unsigned long long>(ticket), samples.size(), static_cast<unsigned long long>(frequency),
+                granularity == MTL4TimestampGranularityPrecise, skipped);
+        std::fflush(file);
+    }
+};
 }
 struct MetalSubmissionState
 {
@@ -42,6 +96,9 @@ struct MetalSubmissionState
     bool batchUploads = true;
     bool serialSubmissions = false;
     bool reuseArgumentTables = true;
+    std::shared_ptr<PassTrace> passTrace;
+    std::vector<PassSample> passSamples;
+    size_t skippedPassSamples = 0;
     std::shared_ptr<CompletionOrder> completionOrder;
     // Accessed only under CompletionOrder::mutex after commit.
     bool gpuFinished = false;
@@ -69,6 +126,7 @@ struct Slot
     id<MTL4CommandBuffer> buffer;
     id<MTL4CommandAllocator> allocator;
     id<MTLResidencySet> residency;
+    id<MTL4CounterHeap> counterHeap;
     NSMutableSet* resources = [NSMutableSet new];
     std::vector<id<MTLBuffer>> uploadPages;
     // Tables contain CPU-side bindings; draws snapshot them into the allocator.
@@ -97,6 +155,7 @@ struct Slot
         [allocator reset];
         [residency removeAllAllocations];
         [resources removeAllObjects];
+        if (counterHeap) [counterHeap invalidateCounterRange:NSMakeRange(0, counterHeap.count)];
         page = offset = 0;
     }
     std::pair<id<MTLBuffer>, size_t> Upload(id<MTLDevice> device, const void* data, size_t length)
@@ -134,6 +193,10 @@ void Complete(const std::shared_ptr<MetalSubmissionState>& state, NSError* error
 {
     @autoreleasepool
     {
+        // Feedback establishes GPU completion; resolve before making the slot
+        // reusable. Profiling adds no explicit GPU wait and is opt-in.
+        if (state->passTrace)
+            state->passTrace->Write(state->ticket, state->passSamples, state->slot->counterHeap, error == nil, state->skippedPassSamples);
         std::vector<std::function<void()>> callbacks;
         {
             std::lock_guard lock(state->mutex);
@@ -196,6 +259,7 @@ struct MetalCommandQueue::Impl
     bool batchUploads = true;
     bool serialSubmissions = false;
     bool reuseArgumentTables = true;
+    std::shared_ptr<PassTrace> passTrace;
     std::shared_ptr<CompletionOrder> completionOrder = std::make_shared<CompletionOrder>();
 };
 MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m_impl(std::make_unique<Impl>())
@@ -215,6 +279,12 @@ MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m
         if ((!m_impl->native && !m_impl->legacy) ||
             ((!m_impl->native || m_impl->serialSubmissions) && !m_impl->event))
             throw std::runtime_error("Metal command queue creation failed");
+        if (m_impl->native)
+            if (const char* path = std::getenv("CEMUX_METAL_PASS_TRACE"))
+            {
+                auto trace = std::make_shared<PassTrace>(path, m_impl->device);
+                if (trace->file && trace->frequency) m_impl->passTrace = std::move(trace);
+            }
     }
 }
 MetalCommandQueue::~MetalCommandQueue()
@@ -241,6 +311,7 @@ MetalSubmission* MetalCommandQueue::NewSubmission()
         state->batchUploads = m_impl->batchUploads;
         state->serialSubmissions = m_impl->serialSubmissions;
         state->reuseArgumentTables = m_impl->reuseArgumentTables;
+        state->passTrace = m_impl->passTrace;
         state->completionOrder = m_impl->completionOrder;
         state->ticket = ++m_impl->ticket;
         if (state->native)
@@ -262,6 +333,15 @@ MetalSubmission* MetalCommandQueue::NewSubmission()
                 slot->residency = [m_impl->device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
                 if (!slot->buffer || !slot->allocator || !slot->residency)
                     throw std::runtime_error("Metal command allocator creation failed");
+                // Diagnostic heaps are bounded independently of in-flight work.
+                // Unprofiled slots continue normally if the budget is exhausted.
+                if (state->passTrace && state->passTrace->heapAttempts++ < 8)
+                {
+                    auto descriptor = [MTL4CounterHeapDescriptor new];
+                    descriptor.type = MTL4CounterHeapTypeTimestamp;
+                    descriptor.count = 2048;
+                    slot->counterHeap = [m_impl->device newCounterHeapWithDescriptor:descriptor error:&error];
+                }
                 m_impl->slots.push_back(slot);
             }
             slot->Reset();
@@ -364,6 +444,32 @@ struct MetalEncoder::Impl
     id<MTL4ArgumentTable> tables[4];
     uint32_t bufferBindings[4]{}, textureBindings[4]{}, samplerBindings[4]{};
     uint64_t bases[4][31]{};
+    size_t traceIndex = std::numeric_limits<size_t>::max();
+    void TraceTimestamp(bool end)
+    {
+        if (traceIndex == std::numeric_limits<size_t>::max()) return;
+        const size_t index = traceIndex * 2 + (end ? 1 : 0);
+        auto trace = state->passTrace;
+        if ([encoder conformsToProtocol:@protocol(MTL4RenderCommandEncoder)])
+            [(id<MTL4RenderCommandEncoder>)encoder writeTimestampWithGranularity:trace->granularity
+                afterStage:trace->renderStage
+                intoHeap:state->slot->counterHeap atIndex:index];
+        else
+            [(id<MTL4ComputeCommandEncoder>)encoder writeTimestampWithGranularity:trace->granularity
+                intoHeap:state->slot->counterHeap atIndex:index];
+    }
+    void BeginTrace(const char* type, size_t width = 0, size_t height = 0)
+    {
+        if (!state->passTrace) return;
+        if (!state->slot->counterHeap || state->passSamples.size() * 2 + 2 > state->slot->counterHeap.count)
+        {
+            ++state->skippedPassSamples;
+            return;
+        }
+        traceIndex = state->passSamples.size();
+        state->passSamples.push_back({type, width, height});
+        TraceTimestamp(false);
+    }
     void Keep(id object) { if (state->native) state->slot->Keep(object); }
     id<MTL4ArgumentTable> Table(size_t stage)
     {
@@ -448,6 +554,7 @@ MetalEncoder::~MetalEncoder() = default;
 void MetalEncoder::release() { delete this; }
 void MetalEncoder::endEncoding()
 {
+    m_impl->TraceTimestamp(true);
     [(id<MTL4CommandEncoder>)m_impl->encoder endEncoding];
     m_impl->RecycleTables();
 }
@@ -463,6 +570,7 @@ MetalEncoder* MetalSubmission::blitCommandEncoder()
     {
         impl->encoder = [m_state->slot->buffer computeCommandEncoder];
         [(id<MTL4ComputeCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        impl->BeginTrace("blit");
     }
     else impl->encoder = [m_state->legacy blitCommandEncoder];
     return new MetalEncoder(std::move(impl));
@@ -474,6 +582,7 @@ MetalEncoder* MetalSubmission::computeCommandEncoder()
     {
         impl->encoder = [m_state->slot->buffer computeCommandEncoder];
         [(id<MTL4ComputeCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        impl->BeginTrace("compute");
     }
     else impl->encoder = [m_state->legacy computeCommandEncoder];
     return new MetalEncoder(std::move(impl));
@@ -519,6 +628,13 @@ MetalEncoder* MetalSubmission::renderCommandEncoder(MTL::RenderPassDescriptor* d
         impl->Keep(source.visibilityResultBuffer);
         impl->encoder = [m_state->slot->buffer renderCommandEncoderWithDescriptor:target];
         [(id<MTL4RenderCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+        if (m_state->passTrace)
+        {
+            id<MTLTexture> output = source.depthAttachment.texture;
+            for (size_t i = 0; i < 8; ++i)
+                if (source.colorAttachments[i].texture) { output = source.colorAttachments[i].texture; break; }
+            impl->BeginTrace("render", output.width, output.height);
+        }
     }
     else impl->encoder = [m_state->legacy renderCommandEncoderWithDescriptor:source];
     return new MetalEncoder(std::move(impl));

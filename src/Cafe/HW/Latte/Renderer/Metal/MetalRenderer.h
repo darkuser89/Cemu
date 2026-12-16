@@ -544,6 +544,8 @@ private:
 	std::vector<MetalSubmission*> m_executingCommandBuffers;
 	MetalEncoderType m_encoderType = MetalEncoderType::None;
 	MetalEncoder* m_commandEncoder = nullptr;
+	NS::SharedPtr<MTL::RenderPassDescriptor> m_imguiRenderPassDescriptor;
+	bool m_deferOverlayEncoder = false;
 
     uint32 m_recordedDrawcalls;
     uint32 m_defaultCommitTreshlod;

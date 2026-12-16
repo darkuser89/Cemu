@@ -196,6 +196,7 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
 
     // Command queue
     m_commandQueue = new MetalCommandQueue(m_device, m_metal4Compiler != nullptr);
+    m_deferOverlayEncoder = m_commandQueue->IsNative() && !std::getenv("CEMUX_METAL_EAGER_OVERLAY");
     cemuLog_log(LogType::Force, "Metal command queue: {}", m_commandQueue->IsNative() ? "Metal 4" : "reference");
 
 
@@ -670,7 +671,12 @@ bool MetalRenderer::ImguiBegin(bool mainWindow)
 	ImGui::NewFrame();
 
 	if (m_encoderType != MetalEncoderType::Render)
-	    GetTemporaryRenderCommandEncoder(renderPassDescriptor);
+	{
+	    if (m_deferOverlayEncoder)
+	        m_imguiRenderPassDescriptor = NS::RetainPtr(renderPassDescriptor);
+	    else
+	        GetTemporaryRenderCommandEncoder(renderPassDescriptor);
+	}
 
 	return true;
 }
@@ -679,13 +685,31 @@ void MetalRenderer::ImguiEnd()
 {
     EnsureImGuiBackend();
 
-    if (m_encoderType != MetalEncoderType::Render)
+    if (m_encoderType != MetalEncoderType::Render && !m_imguiRenderPassDescriptor)
     {
         cemuLog_logOnce(LogType::Force, "no render command encoder, cannot draw ImGui");
         return;
     }
 
     ImGui::Render();
+	if (m_performanceMonitor.IsTracing())
+	{
+	    const auto* data = ImGui::GetDrawData();
+	    m_performanceMonitor.RecordOverlay(data->CmdListsCount, data->TotalVtxCount, data->TotalIdxCount);
+	}
+	if (m_imguiRenderPassDescriptor)
+	{
+	    // An empty frame needs no attachment load/store pass. Test command lists,
+	    // not vertex counts: callback-only lists must keep the original path.
+	    if (ImGui::GetDrawData()->CmdListsCount > 0)
+	        GetTemporaryRenderCommandEncoder(m_imguiRenderPassDescriptor.get());
+	    m_imguiRenderPassDescriptor.reset();
+	    if (m_encoderType != MetalEncoderType::Render)
+	    {
+	        EndEncoding();
+	        return;
+	    }
+	}
 	ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), GetCurrentCommandBuffer(), (MetalEncoder*)m_commandEncoder);
 	//ImGui::EndFrame();
 
@@ -2087,9 +2111,19 @@ bool MetalRenderer::AcquireDrawable(bool mainWindow)
     }
 
     const bool needsDrawable = layer.GetDrawable() == nullptr;
+    const bool traceAcquire = needsDrawable && m_performanceMonitor.IsTracing();
+    const auto acquireStart = traceAcquire ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool acquired = layer.AcquireDrawable();
+    const double acquireMilliseconds = traceAcquire ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquireStart).count() : 0;
     if (acquired && needsDrawable && m_commandQueue->IsNative())
         GetCommandBuffer()->waitForDrawable(layer.GetDrawable());
+    if (traceAcquire)
+    {
+        const auto* commandBuffer = m_currentCommandBuffer.m_commandBuffer;
+        m_performanceMonitor.RecordDrawableAcquire(commandBuffer ? commandBuffer->Ticket() : 0,
+            m_currentCommandBuffer.m_commited ? 0 : m_recordedDrawcalls, static_cast<uint32>(m_encoderType),
+            mainWindow, m_commandQueue->IsNative(), acquired, acquireMilliseconds);
+    }
     return acquired;
 }
 

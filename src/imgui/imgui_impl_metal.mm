@@ -459,6 +459,9 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
 
 - (MetalBuffer*)dequeueReusableBufferOfLength:(NSUInteger)length device:(id<MTLDevice>)device
 {
+    // Callback-only draw lists can have no vertices or indices. Metal still
+    // requires a nonzero allocation for the backend's placeholder bindings.
+    length = MAX(length, (NSUInteger)1);
     uint64_t now = GetMachAbsoluteTimeInSeconds();
 
     @synchronized(self.bufferCache)
