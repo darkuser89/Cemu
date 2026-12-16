@@ -8,6 +8,7 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -92,6 +93,8 @@ Metal4ArchiveCache::Metal4ArchiveCache(id<MTLDevice> device, const Metal4Compile
 {
     auto attributes = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     m_writer = dispatch_queue_create("org.cemux.metal4.archive", attributes);
+    m_captureQueue = dispatch_queue_create("org.cemux.metal4.capture",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     if (options.directory.empty())
         return;
     if (options.namespaceKey.empty() || !std::all_of(options.namespaceKey.begin(), options.namespaceKey.end(),
@@ -229,6 +232,22 @@ void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor, const s
                 Metal4CompilerTrace("archive-begin", key);
                 pipeline = [entry.archive newRenderPipelineStateWithDescriptor:probe error:&error];
                 Metal4CompilerTrace(pipeline ? "archive-end" : "archive-miss", key);
+                if (!pipeline && std::getenv("CEMUX_METAL_COMPILER_TRACE"))
+                {
+                    // A matching index can still be rejected by the native
+                    // archive. Keep that reason separate from an index miss.
+                    std::string detail = error.localizedDescription.UTF8String ?: "No NSError returned";
+                    detail.resize(std::min(detail.size(), size_t(1024)));
+                    for (char& ch : detail) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+                    auto colors = [descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class] ?
+                        ((MTL4RenderPipelineDescriptor*)descriptor).colorAttachments :
+                        ((MTL4MeshRenderPipelineDescriptor*)descriptor).colorAttachments;
+                    for (size_t i = 0; i < 8; ++i)
+                        detail += " color" + std::to_string(i) + "=" +
+                            std::to_string(colors[i].pixelFormat) + "/" + std::to_string(colors[i].writeMask);
+                    Metal4CompilerTrace("archive-error", key + " " + entry.path.filename().string() + " " +
+                        (error.domain.UTF8String ?: "") + " " + std::to_string(error.code) + " " + detail);
+                }
                 if (pipeline) break;
             }
             if (pipeline)
@@ -311,6 +330,26 @@ Metal4ArchiveCache::Lease Metal4ArchiveCache::Acquire(id<MTL4Compiler> fallback,
     ++m_idleGeneration;
     lease.tracked = true;
     return lease;
+}
+
+void Metal4ArchiveCache::CompileCapture(const Lease& lease,
+    std::function<void(id<MTLRenderPipelineState>, NSError*)> completion)
+{
+    // The asynchronous system capture path can omit texture fragment binaries
+    // or fault during function-key serialization. The synchronous native API
+    // captures these correctly. Keep the public future asynchronous, and bound
+    // queued captures by the admitted batch rather than blocking its caller.
+    Register(lease, nil);
+    auto ownedLease = lease;
+    dispatch_async(m_captureQueue, ^{
+        @autoreleasepool
+        {
+            NSError* error = nil;
+            auto pipeline = [ownedLease.compiler newRenderPipelineStateWithDescriptor:ownedLease.descriptor
+                compilerTaskOptions:nil error:&error];
+            completion(pipeline, error);
+        }
+    });
 }
 
 void Metal4ArchiveCache::Register(const Lease& lease, id<MTL4CompilerTask> task)

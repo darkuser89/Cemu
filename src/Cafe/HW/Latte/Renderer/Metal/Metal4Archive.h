@@ -41,6 +41,8 @@ public:
         std::function<void(id<MTLRenderPipelineState>)> completion, uint64_t profileParent = 0);
     Lease Acquire(id<MTL4Compiler> fallback, const std::string& key);
     void Register(const Lease& lease, id<MTL4CompilerTask> task);
+    void CompileCapture(const Lease& lease,
+        std::function<void(id<MTLRenderPipelineState>, NSError*)> completion);
     void Complete(const Lease& lease, bool success);
     void Flush();
     Metal4Compiler::CacheStatistics Statistics() const;
@@ -62,6 +64,7 @@ private:
     id<MTL4Compiler> m_captureCompiler;
     id<MTL4PipelineDataSetSerializer> m_captureSerializer;
     dispatch_queue_t m_writer;
+    dispatch_queue_t m_captureQueue;
     Metal4Compiler::CacheOptions m_options;
     std::filesystem::path m_directory;
     std::string m_prefix;

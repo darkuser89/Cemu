@@ -96,6 +96,22 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
             return future;
         }
         const std::string identity = request->identity.UTF8String ?: "";
+        // Explicitly selected local reproductions only: keep normal tracing
+        // source-free, and never dump every shader during a compilation burst.
+        if (const char* selected = std::getenv("CEMUX_METAL_TRACE_LIBRARY"); selected && !identity.empty() &&
+            source.size() <= 1024 * 1024 && std::string_view(selected).find(identity) != std::string_view::npos)
+        {
+            if (const char* path = std::getenv("CEMUX_METAL_COMPILER_TRACE"))
+            {
+                static std::mutex sourceMutex;
+                std::lock_guard lock(sourceMutex);
+                if (FILE* file = std::fopen((std::string(path) + "." + identity + ".metal").c_str(), "wb"))
+                {
+                    std::fwrite(source.data(), 1, source.size(), file);
+                    std::fclose(file);
+                }
+            }
+        }
         request->profile.Start(MetalCompileProfile::Kind::LibraryRequest, identity);
         Metal4CompilerTrace("library-begin", identity);
         [m_impl->compiler newLibraryWithDescriptor:descriptor completionHandler:^(id<MTLLibrary> library, NSError* error) {
@@ -190,6 +206,16 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
         compileProfile.Relate(profile.ID(), lease.batch ? lease.batch->profileID : 0);
         auto self = shared_from_this();
         Metal4CompilerTrace("pipeline-begin", key, lease.batch != nullptr);
+        if (lease.batch)
+        {
+            archives->CompileCapture(lease, [self, lease](id<MTLRenderPipelineState> pipeline, NSError* error) {
+                Metal4CompilerTrace(pipeline ? "pipeline-end" : "pipeline-error", self->key, true);
+                self->compileProfile.Finish(pipeline != nil);
+                self->Publish(pipeline, error);
+                self->archives->Complete(lease, pipeline != nil);
+            });
+            return;
+        }
         auto task = [lease.compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil
             completionHandler:^(id<MTLRenderPipelineState> pipeline, NSError* error) {
                 @autoreleasepool
