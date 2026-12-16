@@ -455,6 +455,9 @@ public:
     void EndOcclusionQuery()
     {
         m_occlusionQuery.m_active = false;
+        // A reused render encoder otherwise keeps counting subsequent draws.
+        if (m_commandEncoder && m_encoderType == MetalEncoderType::Render)
+            m_commandEncoder->setVisibilityResultMode(MTL::VisibilityResultModeDisabled, OCCLUSION_QUERY_POOL_SIZE * sizeof(uint64));
 
         // Release the old command buffer
         if (m_occlusionQuery.m_lastCommandBuffer)

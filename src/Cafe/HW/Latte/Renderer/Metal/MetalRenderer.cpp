@@ -244,7 +244,9 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
         m_defaultCommitTreshlod = 196;
 
     // Occlusion queries
-    m_occlusionQuery.m_resultBuffer = m_device->newBuffer(OCCLUSION_QUERY_POOL_SIZE * sizeof(uint64), MTL::ResourceStorageModeShared);
+    // Disabling visibility at a previously used offset can reset its result.
+    // Keep a dedicated, unread slot outside the query ring for that transition.
+    m_occlusionQuery.m_resultBuffer = m_device->newBuffer((OCCLUSION_QUERY_POOL_SIZE + 1) * sizeof(uint64), MTL::ResourceStorageModeShared);
 #ifdef CEMU_DEBUG_ASSERT
     m_occlusionQuery.m_resultBuffer->setLabel(GetLabel("Occlusion query result buffer", m_occlusionQuery.m_resultBuffer));
 #endif
