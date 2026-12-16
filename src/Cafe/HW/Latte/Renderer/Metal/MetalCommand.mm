@@ -176,7 +176,8 @@ struct Slot
         const size_t position = offset;
         std::memcpy((char*)buffer.contents + position, data, length);
         offset += aligned;
-        Keep(buffer);
+        // The only caller binds this allocation immediately through Set*Buffer,
+        // which establishes residency and submission ownership once.
         return {buffer, position};
     }
 };
@@ -653,7 +654,7 @@ void MetalEncoder::setStencilReferenceValues(uint32_t f,uint32_t b) { [RENDER se
 void MetalEncoder::setVisibilityResultMode(MTL::VisibilityResultMode mode,size_t offset) { [RENDER setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:offset]; }
 #define STAGE(Name, Index) \
 void MetalEncoder::set##Name##Buffer(MTL::Buffer* b,size_t offset,size_t index) { \
- if (m_impl->state->native) { id<MTLBuffer> buffer=Obj(b);m_impl->Keep(buffer);m_impl->bufferBindings[Index]|=1u<<index;m_impl->bases[Index][index]=buffer.gpuAddress;[m_impl->Table(Index) setAddress:buffer ? buffer.gpuAddress+offset : 0 atIndex:index]; } \
+ if (m_impl->state->native) { id<MTLBuffer> buffer=Obj(b);m_impl->Keep(buffer);m_impl->bufferBindings[Index]|=1u<<index;const auto address=buffer.gpuAddress;m_impl->bases[Index][index]=address;[m_impl->Table(Index) setAddress:buffer ? address+offset : 0 atIndex:index]; } \
  else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##Buffer:Obj(b) offset:offset atIndex:index]; } \
 void MetalEncoder::set##Name##BufferOffset(size_t offset,size_t index) { \
  if(m_impl->state->native) { m_impl->bufferBindings[Index]|=1u<<index;[m_impl->Table(Index) setAddress:m_impl->bases[Index][index]+offset atIndex:index]; } \
