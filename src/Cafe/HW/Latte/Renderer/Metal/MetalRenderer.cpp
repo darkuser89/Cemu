@@ -122,6 +122,7 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
         m_positionInvariance = true;
         break;
     }
+    cemuLog_log(LogType::Force, "Metal 4: position invariance {}", m_positionInvariance ? "enabled" : "disabled");
 
     // Pick a device
     auto& config = GetConfig();
