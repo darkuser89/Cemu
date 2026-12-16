@@ -37,6 +37,7 @@ public:
 	}
 
     MTL::Library* GetLibrary() const { return m_library; }
+    bool HasCompiledStage() const { return m_library != nullptr || m_function != nullptr; }
 
 	void PreponeCompilation(bool isRenderThread) override;
 	bool IsCompiled() override;

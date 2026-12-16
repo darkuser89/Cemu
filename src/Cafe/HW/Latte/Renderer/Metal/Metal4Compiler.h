@@ -24,6 +24,13 @@ public:
         std::string error;
     };
 
+    struct FunctionNames
+    {
+        const char* vertexOrObject = nullptr;
+        const char* fragment = nullptr;
+        const char* mesh = nullptr;
+    };
+
     struct CacheOptions
     {
         std::string directory;
@@ -60,6 +67,9 @@ public:
     // are retained by the copied Metal 4 function descriptors before returning.
     std::future<PipelineResult> CompileRenderPipelineAsync(void* descriptor,
         void* vertexOrObjectLibrary, void* fragmentLibrary, void* meshLibrary = nullptr);
+    // Copies names before returning; native callers need no legacy MTLFunction.
+    std::future<PipelineResult> CompileRenderPipelineAsync(void* descriptor,
+        void* vertexOrObjectLibrary, void* fragmentLibrary, void* meshLibrary, FunctionNames names);
 
 private:
     struct Impl;

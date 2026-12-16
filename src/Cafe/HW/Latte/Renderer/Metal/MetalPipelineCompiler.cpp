@@ -12,6 +12,7 @@
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 
 #include <chrono>
+#include "MetalCompileProfile.h"
 
 extern std::atomic_int g_compiling_pipelines;
 extern std::atomic_int g_compiling_pipelines_async;
@@ -326,6 +327,14 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
     if (m_usesGeometryShader && !m_mtlr->SupportsMeshShaders())
         return false;
 
+    // Cache loader calls historically pass isRenderThread=true. Keep those
+    // separate from critical runtime work without changing compilation policy.
+    const uint64_t profileFlags = (m_mtlr->GetMetal4Compiler() ? MetalCompileProfile::Native : 0) |
+        (!showInOverlay ? MetalCompileProfile::Loading : (isRenderThread ? MetalCompileProfile::RenderThread : 0));
+    MetalCompileProfile::Scope totalProfile(MetalCompileProfile::Kind::PipelineTotal, profileFlags,
+        0, 0, m_usesGeometryShader ? 1 : 0);
+    totalProfile.SetDetail(forceCompile ? 1 : 0);
+
     if (forceCompile)
 	{
 		// if some shader stages are not compiled yet, compile them now
@@ -347,9 +356,9 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
 			return false;
 	}
 
-    if (!m_vertexShaderMtl || !m_vertexShaderMtl->GetFunction() ||
-        (m_usesGeometryShader && (!m_geometryShaderMtl || !m_geometryShaderMtl->GetFunction())) ||
-        (m_rasterizationEnabled && (!m_pixelShaderMtl || !m_pixelShaderMtl->GetFunction())))
+    if (!m_vertexShaderMtl || !m_vertexShaderMtl->HasCompiledStage() ||
+        (m_usesGeometryShader && (!m_geometryShaderMtl || !m_geometryShaderMtl->HasCompiledStage())) ||
+        (m_rasterizationEnabled && (!m_pixelShaderMtl || !m_pixelShaderMtl->HasCompiledStage())))
     {
         cemuLog_log(LogType::Force, "Metal pipeline cannot compile because a shader stage failed");
         return false;
@@ -361,7 +370,9 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
     NS::Error* error = nullptr;
 
     auto start = std::chrono::high_resolution_clock::now();
-    if (m_usesGeometryShader)
+    MetalCompileProfile::Scope stateProfile(MetalCompileProfile::Kind::PipelineState, profileFlags,
+        0, 0, m_usesGeometryShader ? 1 : 0);
+    if (m_usesGeometryShader && !m_mtlr->GetMetal4Compiler())
     {
         auto desc = static_cast<MTL::MeshRenderPipelineDescriptor*>(m_pipelineDescriptor);
 
@@ -375,7 +386,7 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
         desc->setLabel(GetLabel("Mesh render pipeline state", desc));
 #endif
     }
-    else
+    else if (!m_mtlr->GetMetal4Compiler())
     {
         auto desc = static_cast<MTL::RenderPipelineDescriptor*>(m_pipelineDescriptor);
 
@@ -394,7 +405,8 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
         auto result = compiler->CompileRenderPipelineAsync(m_pipelineDescriptor,
             m_vertexShaderMtl->GetLibrary(),
             m_rasterizationEnabled ? m_pixelShaderMtl->GetLibrary() : nullptr,
-            m_usesGeometryShader ? m_geometryShaderMtl->GetLibrary() : nullptr).get();
+            m_usesGeometryShader ? m_geometryShaderMtl->GetLibrary() : nullptr,
+            {"main0", m_rasterizationEnabled ? "main0" : nullptr, m_usesGeometryShader ? "main0" : nullptr}).get();
         if (result.pipeline)
             pipeline = static_cast<MTL::RenderPipelineState*>(result.pipeline.get())->retain();
         nativeError = std::move(result.error);
@@ -403,6 +415,7 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
         pipeline = m_mtlr->GetDevice()->newRenderPipelineState(static_cast<MTL::MeshRenderPipelineDescriptor*>(m_pipelineDescriptor), MTL::PipelineOptionNone, nullptr, &error);
     else
         pipeline = m_mtlr->GetDevice()->newRenderPipelineState(static_cast<MTL::RenderPipelineDescriptor*>(m_pipelineDescriptor), MTL::PipelineOptionNone, nullptr, &error);
+    stateProfile.Finish();
     auto end = std::chrono::high_resolution_clock::now();
 
     auto creationDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();

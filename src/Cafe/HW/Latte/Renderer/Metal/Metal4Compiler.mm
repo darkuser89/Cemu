@@ -116,13 +116,17 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
 
 namespace
 {
-MTL4LibraryFunctionDescriptor* FunctionDescriptor(id<MTLFunction> function, void* library)
+MTL4LibraryFunctionDescriptor* FunctionDescriptor(id<MTLFunction> function, void* library, const char* name)
 {
-    if (!function || !library)
+    if ((!function && !name) || !library)
         return nil;
     auto descriptor = [MTL4LibraryFunctionDescriptor new];
     descriptor.library = (__bridge id<MTLLibrary>)library;
-    descriptor.name = function.name;
+    descriptor.name = name ? [NSString stringWithUTF8String:name] : function.name;
+    // A missing entry point can trigger a system validation assertion before
+    // the completion handler. Check names without creating an MTLFunction.
+    if (!descriptor.name.length || ![descriptor.library.functionNames containsObject:descriptor.name])
+        return nil;
     return descriptor;
 }
 
@@ -203,6 +207,12 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
 std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelineAsync(
     void* descriptor, void* vertexOrObjectLibrary, void* fragmentLibrary, void* meshLibrary)
 {
+    return CompileRenderPipelineAsync(descriptor, vertexOrObjectLibrary, fragmentLibrary, meshLibrary, {});
+}
+
+std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelineAsync(
+    void* descriptor, void* vertexOrObjectLibrary, void* fragmentLibrary, void* meshLibrary, FunctionNames names)
+{
     auto promise = std::make_shared<std::promise<PipelineResult>>();
     auto future = promise->get_future();
     @autoreleasepool
@@ -222,16 +232,16 @@ std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelin
             auto native = [MTL4MeshRenderPipelineDescriptor new];
             CopyFragmentState(old, native);
             archiveEligible = native.rasterizationEnabled;
-            native.objectFunctionDescriptor = FunctionDescriptor(old.objectFunction, vertexOrObjectLibrary);
-            native.meshFunctionDescriptor = FunctionDescriptor(old.meshFunction, meshLibrary);
-            native.fragmentFunctionDescriptor = FunctionDescriptor(old.fragmentFunction, fragmentLibrary);
+            native.objectFunctionDescriptor = FunctionDescriptor(old.objectFunction, vertexOrObjectLibrary, names.vertexOrObject);
+            native.meshFunctionDescriptor = FunctionDescriptor(old.meshFunction, meshLibrary, names.mesh);
+            native.fragmentFunctionDescriptor = FunctionDescriptor(old.fragmentFunction, fragmentLibrary, names.fragment);
             native.maxTotalThreadsPerObjectThreadgroup = old.maxTotalThreadsPerObjectThreadgroup;
             native.maxTotalThreadsPerMeshThreadgroup = old.maxTotalThreadsPerMeshThreadgroup;
             native.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = old.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth;
             native.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = old.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
             native.payloadMemoryLength = old.payloadMemoryLength;
             native.maxTotalThreadgroupsPerMeshGrid = old.maxTotalThreadgroupsPerMeshGrid;
-            missingStage = !native.objectFunctionDescriptor || !native.meshFunctionDescriptor || (old.fragmentFunction && !native.fragmentFunctionDescriptor);
+            missingStage = !native.objectFunctionDescriptor || !native.meshFunctionDescriptor || ((old.fragmentFunction || names.fragment) && !native.fragmentFunctionDescriptor);
             nativeDescriptor = native;
         }
         else if ([source isKindOfClass:[MTLRenderPipelineDescriptor class]])
@@ -240,11 +250,11 @@ std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelin
             auto native = [MTL4RenderPipelineDescriptor new];
             CopyFragmentState(old, native);
             archiveEligible = native.rasterizationEnabled;
-            native.vertexFunctionDescriptor = FunctionDescriptor(old.vertexFunction, vertexOrObjectLibrary);
-            native.fragmentFunctionDescriptor = FunctionDescriptor(old.fragmentFunction, fragmentLibrary);
+            native.vertexFunctionDescriptor = FunctionDescriptor(old.vertexFunction, vertexOrObjectLibrary, names.vertexOrObject);
+            native.fragmentFunctionDescriptor = FunctionDescriptor(old.fragmentFunction, fragmentLibrary, names.fragment);
             native.vertexDescriptor = old.vertexDescriptor;
             native.inputPrimitiveTopology = old.inputPrimitiveTopology;
-            missingStage = !native.vertexFunctionDescriptor || (old.fragmentFunction && !native.fragmentFunctionDescriptor);
+            missingStage = !native.vertexFunctionDescriptor || ((old.fragmentFunction || names.fragment) && !native.fragmentFunctionDescriptor);
             nativeDescriptor = native;
         }
         else
@@ -254,7 +264,7 @@ std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelin
         }
         if (missingStage)
         {
-            promise->set_value({{}, "Metal 4 pipeline is missing a shader stage library"});
+            promise->set_value({{}, "Metal 4 pipeline is missing a shader stage library or entry point"});
             return future;
         }
         auto request = std::make_shared<PipelineRequest>();

@@ -6,6 +6,7 @@
 #include <string>
 #include <fmt/format.h>
 #include "Metal4Compiler.h"
+#include "MetalCompileProfile.h"
 
 class MetalPerformanceMonitor
 {
@@ -34,7 +35,7 @@ public:
             }
         }
         if (m_traceFile)
-            std::fputs("frame,elapsed_ms,interval_ms,gpu_allocated_bytes,inflight_submissions,submission,command_buffers,render_passes,draws,clears\n", m_traceFile);
+            std::fputs("frame,elapsed_ms,interval_ms,gpu_allocated_bytes,inflight_submissions,submission,command_buffers,render_passes,draws,clears,steady_ns,thread_id\n", m_traceFile);
         if (m_gpuFile)
             std::fputs("submission,gpu_start_s,gpu_end_s,duration_ms,success\n", m_gpuFile);
         if (m_archiveFile)
@@ -107,9 +108,11 @@ public:
         const double interval = std::chrono::duration<double, std::milli>(now - m_previous).count();
         m_previous = now;
         // fmt's default formatting is independent of the application's locale.
-        fmt::print(m_traceFile, "{},{:.6f},{:.6f},{},{},{},{},{},{},{}\n",
+        fmt::print(m_traceFile, "{},{:.6f},{:.6f},{},{},{},{},{},{},{},{},{}\n",
             ++m_frame, elapsed, interval, allocatedBytes, inflight,
-            submission, m_commandBuffers, m_renderPasses, m_draws, m_clears);
+            submission, m_commandBuffers, m_renderPasses, m_draws, m_clears,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
+            MetalCompileProfile::Trace::Thread());
         // Preserve complete records even on process termination without destructors.
         std::fflush(m_traceFile);
     }

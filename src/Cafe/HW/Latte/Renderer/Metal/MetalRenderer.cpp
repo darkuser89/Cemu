@@ -285,12 +285,14 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
     }
 
     // Pipelines
-    NS_STACK_SCOPED MTL::Function* vertexFullscreenFunction = utilityLibrary->newFunction(ToNSString("vertexFullscreen"));
-    NS_STACK_SCOPED MTL::Function* fragmentCopyDepthToColorFunction = utilityLibrary->newFunction(ToNSString("fragmentCopyDepthToColor"));
-
     m_copyDepthToColorDesc = MTL::RenderPipelineDescriptor::alloc()->init();
-    m_copyDepthToColorDesc->setVertexFunction(vertexFullscreenFunction);
-    m_copyDepthToColorDesc->setFragmentFunction(fragmentCopyDepthToColorFunction);
+    if (!GetMetal4Compiler())
+    {
+        NS_STACK_SCOPED MTL::Function* vertexFullscreenFunction = utilityLibrary->newFunction(ToNSString("vertexFullscreen"));
+        NS_STACK_SCOPED MTL::Function* fragmentCopyDepthToColorFunction = utilityLibrary->newFunction(ToNSString("fragmentCopyDepthToColor"));
+        m_copyDepthToColorDesc->setVertexFunction(vertexFullscreenFunction);
+        m_copyDepthToColorDesc->setFragmentFunction(fragmentCopyDepthToColorFunction);
+    }
 
     // Void vertex pipelines
     if (m_isAppleGPU)
@@ -302,11 +304,11 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
 }
 
 MTL::RenderPipelineState* MetalRenderer::CreateRenderPipeline(MTL::RenderPipelineDescriptor* descriptor,
-    MTL::Library* vertexLibrary, MTL::Library* fragmentLibrary)
+    MTL::Library* vertexLibrary, MTL::Library* fragmentLibrary, Metal4Compiler::FunctionNames names)
 {
     if (auto* compiler = GetMetal4Compiler())
     {
-        auto result = compiler->CompileRenderPipelineAsync(descriptor, vertexLibrary, fragmentLibrary).get();
+        auto result = compiler->CompileRenderPipelineAsync(descriptor, vertexLibrary, fragmentLibrary, nullptr, names).get();
         if (result.pipeline)
             return static_cast<MTL::RenderPipelineState*>(result.pipeline.get())->retain();
         cemuLog_log(LogType::Force, "error creating Metal 4 render pipeline state: {}", result.error);
@@ -1687,7 +1689,8 @@ void MetalRenderer::draw_handleSpecialState5()
 	{
 	    m_copyDepthToColorDesc->colorAttachments()->object(0)->setPixelFormat(colorPixelFormat);
 
-        pipeline = CreateRenderPipeline(m_copyDepthToColorDesc, m_utilityLibrary, m_utilityLibrary);
+        pipeline = CreateRenderPipeline(m_copyDepthToColorDesc, m_utilityLibrary, m_utilityLibrary,
+            {"vertexFullscreen", "fragmentCopyDepthToColor", nullptr});
 	}
 
 	// Sadly, we need to end encoding to ensure that the depth data is up-to-date

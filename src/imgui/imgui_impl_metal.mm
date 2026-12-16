@@ -555,13 +555,21 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
         return nil;
     }
 
-    id<MTLFunction> vertexFunction = [library newFunctionWithName:@"vertex_main"];
-    id<MTLFunction> fragmentFunction = [library newFunctionWithName:@"fragment_main"];
-
-    if (vertexFunction == nil || fragmentFunction == nil)
+    id<MTLFunction> vertexFunction = nil;
+    id<MTLFunction> fragmentFunction = nil;
+    bool needsFunctionObjects = true;
+#ifdef IMGUI_IMPL_METAL_CPP
+    needsFunctionObjects = self.compiler == nullptr;
+#endif
+    if (needsFunctionObjects)
     {
-        NSLog(@"Error: failed to find Metal shader functions in library: %@", error);
-        return nil;
+        vertexFunction = [library newFunctionWithName:@"vertex_main"];
+        fragmentFunction = [library newFunctionWithName:@"fragment_main"];
+        if (vertexFunction == nil || fragmentFunction == nil)
+        {
+            NSLog(@"Error: failed to find Metal shader functions in library: %@", error);
+            return nil;
+        }
     }
 
     MTLVertexDescriptor* vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
@@ -599,7 +607,7 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
     if (self.compiler)
     {
         auto result = self.compiler->CompileRenderPipelineAsync((__bridge void*)pipelineDescriptor,
-            (__bridge void*)library, (__bridge void*)library).get();
+            (__bridge void*)library, (__bridge void*)library, nullptr, {"vertex_main", "fragment_main", nullptr}).get();
         renderPipelineState = (__bridge id<MTLRenderPipelineState>)result.pipeline.get();
         if (!renderPipelineState)
             NSLog(@"Error: failed to create Metal 4 overlay pipeline: %s", result.error.c_str());

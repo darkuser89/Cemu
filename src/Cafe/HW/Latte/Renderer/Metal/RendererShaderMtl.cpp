@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/Metal/RendererShaderMtl.h"
 #include "Cafe/HW/Latte/Renderer/Metal/MetalRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Metal/MetalCommon.h"
+#include "Cafe/HW/Latte/Renderer/Metal/MetalCompileProfile.h"
 
 //#include "Cemu/FileCache/FileCache.h"
 //#include "config/ActiveSettings.h"
@@ -248,6 +249,11 @@ RendererShaderMtl::~RendererShaderMtl()
 
 void RendererShaderMtl::PreponeCompilation(bool isRenderThread)
 {
+    const bool loading = s_isLoadingShadersMtl.load(std::memory_order_relaxed);
+    MetalCompileProfile::Scope profile(MetalCompileProfile::Kind::ShaderPrepone,
+        (m_mtlr->GetMetal4Compiler() ? MetalCompileProfile::Native : 0) |
+        (loading ? MetalCompileProfile::Loading : (isRenderThread ? MetalCompileProfile::RenderThread : 0)) |
+        (m_isGameShader ? MetalCompileProfile::GameShader : 0), m_baseHash, m_auxHash, static_cast<uint64_t>(m_type));
 	shaderMtlThreadPool.s_compilationQueueMutex.lock();
 	bool isStillQueued = m_compilationState.hasState(COMPILATION_STATE::QUEUED);
 	if (isStillQueued)
@@ -257,6 +263,7 @@ void RendererShaderMtl::PreponeCompilation(bool isRenderThread)
 		m_compilationState.setValue(COMPILATION_STATE::COMPILING);
 	}
 	shaderMtlThreadPool.s_compilationQueueMutex.unlock();
+	profile.SetDetail(isStillQueued ? 1 : 2); // Stolen queued job versus waiting for another worker.
 	if (!isStillQueued)
 	{
 		m_compilationState.waitUntilValue(COMPILATION_STATE::DONE);
@@ -279,6 +286,10 @@ bool RendererShaderMtl::IsCompiled()
 
 bool RendererShaderMtl::WaitForCompiled()
 {
+    MetalCompileProfile::Scope profile(MetalCompileProfile::Kind::ShaderWait,
+        (m_mtlr->GetMetal4Compiler() ? MetalCompileProfile::Native : 0) |
+        (s_isLoadingShadersMtl.load(std::memory_order_relaxed) ? MetalCompileProfile::Loading : 0) |
+        (m_isGameShader ? MetalCompileProfile::GameShader : 0), m_baseHash, m_auxHash, static_cast<uint64_t>(m_type));
 	m_compilationState.waitUntilValue(COMPILATION_STATE::DONE);
 	return true;
 }
@@ -290,6 +301,10 @@ bool RendererShaderMtl::ShouldCountCompilation() const
 
 MTL::Library* RendererShaderMtl::LibraryFromSource()
 {
+    MetalCompileProfile::Scope profile(MetalCompileProfile::Kind::Library,
+        (m_mtlr->GetMetal4Compiler() ? MetalCompileProfile::Native : 0) |
+        (s_isLoadingShadersMtl.load(std::memory_order_relaxed) ? MetalCompileProfile::Loading : 0) |
+        (m_isGameShader ? MetalCompileProfile::GameShader : 0), m_baseHash, m_auxHash, static_cast<uint64_t>(m_type));
     NS_STACK_SCOPED auto pool = NS::AutoreleasePool::alloc()->init();
     // Compile from source
     NS_STACK_SCOPED MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
@@ -380,13 +395,15 @@ void RendererShaderMtl::CompileInternal()
         */
     }
 
-    m_function = library->newFunction(ToNSString("main0"));
     // Metal 4 builds function descriptors from the library, rather than from
     // MTLFunction. The reference renderer keeps its original ownership behavior.
     if (m_mtlr->GetMetal4Compiler())
         m_library = library;
     else
+    {
+        m_function = library->newFunction(ToNSString("main0"));
         library->release();
+    }
 
 	// Count shader compilation
 	if (ShouldCountCompilation())

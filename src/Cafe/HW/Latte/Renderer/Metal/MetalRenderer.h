@@ -165,7 +165,7 @@ public:
 
     Metal4Compiler* GetMetal4Compiler() const { return m_metal4Compiler.get(); }
     MTL::RenderPipelineState* CreateRenderPipeline(MTL::RenderPipelineDescriptor* descriptor,
-        MTL::Library* vertexLibrary, MTL::Library* fragmentLibrary);
+        MTL::Library* vertexLibrary, MTL::Library* fragmentLibrary, Metal4Compiler::FunctionNames names = {});
 
 	void InitializeLayer(const Vector2i& size, bool mainWindow);
 	void ShutdownLayer(bool mainWindow);
