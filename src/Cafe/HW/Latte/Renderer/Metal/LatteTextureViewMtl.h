@@ -15,6 +15,7 @@ public:
 	~LatteTextureViewMtl();
 
     MTL::Texture* GetSwizzledView(uint32 gpuSamplerSwizzle);
+    MTL::Texture* GetRenderTargetView();
 
     MTL::Texture* GetRGBAView()
     {
@@ -27,11 +28,12 @@ private:
 	class LatteTextureMtl* m_baseTexture;
 
 	MTL::Texture* m_rgbaView;
+	MTL::Texture* m_renderTargetView = nullptr;
 	struct {
 	    uint32 key;
 	    MTL::Texture* texture;
 	} m_viewCache[4] = {{INVALID_SWIZZLE, nullptr}, {INVALID_SWIZZLE, nullptr}, {INVALID_SWIZZLE, nullptr}, {INVALID_SWIZZLE, nullptr}};
 	std::unordered_map<uint32, MTL::Texture*> m_fallbackViewCache;
 
-    MTL::Texture* CreateSwizzledView(uint32 gpuSamplerSwizzle);
+    MTL::Texture* CreateSwizzledView(uint32 gpuSamplerSwizzle, bool applyFormatSwizzle = true);
 };

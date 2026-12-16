@@ -62,6 +62,8 @@ LatteTextureViewMtl::LatteTextureViewMtl(MetalRenderer* mtlRenderer, LatteTextur
 
 LatteTextureViewMtl::~LatteTextureViewMtl()
 {
+    if (m_renderTargetView)
+        m_renderTargetView->release();
     m_rgbaView->release();
 	for (sint32 i = 0; i < std::size(m_viewCache); i++)
     {
@@ -119,16 +121,30 @@ MTL::Texture* LatteTextureViewMtl::GetSwizzledView(uint32 gpuSamplerSwizzle)
     return texture;
 }
 
-MTL::Texture* LatteTextureViewMtl::CreateSwizzledView(uint32 gpuSamplerSwizzle)
+MTL::Texture* LatteTextureViewMtl::GetRenderTargetView()
+{
+    if (m_rgbaView->usage() & MTL::TextureUsageRenderTarget)
+        return m_rgbaView;
+    // Format replication/reordering belongs to sampling. Metal removes render
+    // target usage from swizzled views, even when their parent is renderable.
+    if (!m_renderTargetView)
+        m_renderTargetView = CreateSwizzledView(RGBA_SWIZZLE, false);
+    return m_renderTargetView;
+}
+
+MTL::Texture* LatteTextureViewMtl::CreateSwizzledView(uint32 gpuSamplerSwizzle, bool applyFormatSwizzle)
 {
     uint32 compSelR = (gpuSamplerSwizzle >> 16) & 0x7;
 	uint32 compSelG = (gpuSamplerSwizzle >> 19) & 0x7;
 	uint32 compSelB = (gpuSamplerSwizzle >> 22) & 0x7;
 	uint32 compSelA = (gpuSamplerSwizzle >> 25) & 0x7;
-	compSelR = LatteTextureMtl_AdjustTextureCompSel(format, compSelR);
-	compSelG = LatteTextureMtl_AdjustTextureCompSel(format, compSelG);
-	compSelB = LatteTextureMtl_AdjustTextureCompSel(format, compSelB);
-	compSelA = LatteTextureMtl_AdjustTextureCompSel(format, compSelA);
+    if (applyFormatSwizzle)
+    {
+		compSelR = LatteTextureMtl_AdjustTextureCompSel(format, compSelR);
+		compSelG = LatteTextureMtl_AdjustTextureCompSel(format, compSelG);
+		compSelB = LatteTextureMtl_AdjustTextureCompSel(format, compSelB);
+		compSelA = LatteTextureMtl_AdjustTextureCompSel(format, compSelA);
+    }
 
 	MTL::TextureType textureType;
     switch (dim)

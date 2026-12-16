@@ -21,6 +21,7 @@
 #include "wxgui/wxgui.h"
 #include "wxgui/CemuApp.h"
 #include "wxgui/MainWindow.h"
+#include <wx/thread.h>
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "config/ActiveSettings.h"
 #include "config/NetworkSettings.h"
@@ -320,6 +321,12 @@ void WindowSystem::NotifyGameLoaded()
 	std::shared_lock lock(g_mutex);
 	if (g_mainFrame)
 	{
+		// Guest title switches arrive from OSLauncherThread, not the UI thread.
+		if (!wxIsMainThread())
+		{
+			g_mainFrame->CallAfter([] { WindowSystem::NotifyGameLoaded(); });
+			return;
+		}
 		g_mainFrame->OnGameLoaded();
 		g_mainFrame->UpdateSettingsAfterGameLaunch();
 	}
@@ -329,7 +336,14 @@ void WindowSystem::NotifyGameExited()
 {
 	std::shared_lock lock(g_mutex);
 	if (g_mainFrame)
+	{
+		if (!wxIsMainThread())
+		{
+			g_mainFrame->CallAfter([] { WindowSystem::NotifyGameExited(); });
+			return;
+		}
 		g_mainFrame->RestoreSettingsAfterGameExited();
+	}
 }
 
 void WindowSystem::RefreshGameList()

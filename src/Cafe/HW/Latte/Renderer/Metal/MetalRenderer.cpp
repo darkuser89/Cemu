@@ -398,6 +398,9 @@ void MetalRenderer::Initialize()
 
 void MetalRenderer::Shutdown()
 {
+    // The global index cache must release reservations through their owner
+    // before this renderer's allocator is destroyed during a title switch.
+    LatteIndices_invalidateAll();
     m_pipelineCache->StopCompilation();
     if (m_metal4Compiler)
     {
@@ -1002,22 +1005,39 @@ void MetalRenderer::texture_setLatteTexture(LatteTextureView* textureView, uint3
 
 void MetalRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, sint32 effectiveSrcX, sint32 effectiveSrcY, sint32 srcSlice, LatteTexture* dst, sint32 dstMip, sint32 effectiveDstX, sint32 effectiveDstY, sint32 dstSlice, sint32 effectiveCopyWidth, sint32 effectiveCopyHeight, sint32 srcDepth_)
 {
-    // Source size seems to apply to the destination texture as well, therefore we need to adjust it when block size doesn't match
-    Uvec2 srcBlockTexelSize = GetMtlPixelFormatInfo(src->format, src->isDepth).blockTexelSize;
-    Uvec2 dstBlockTexelSize = GetMtlPixelFormatInfo(dst->format, dst->isDepth).blockTexelSize;
-    if (srcBlockTexelSize.x != dstBlockTexelSize.x || srcBlockTexelSize.y != dstBlockTexelSize.y)
-    {
-        uint32 multX = (srcBlockTexelSize.x > dstBlockTexelSize.x ? srcBlockTexelSize.x / dstBlockTexelSize.x : dstBlockTexelSize.x / srcBlockTexelSize.x);
-        effectiveCopyWidth *= multX;
-
-        uint32 multY = (srcBlockTexelSize.y > dstBlockTexelSize.y ? srcBlockTexelSize.y / dstBlockTexelSize.y : dstBlockTexelSize.y / srcBlockTexelSize.y);
-        effectiveCopyHeight *= multY;
-    }
-
     auto blitCommandEncoder = GetBlitCommandEncoder();
 
     auto mtlSrc = static_cast<LatteTextureMtl*>(src)->GetTexture();
     auto mtlDst = static_cast<LatteTextureMtl*>(dst)->GetTexture();
+
+    const auto srcInfo = GetMtlPixelFormatInfo(src->format, src->isDepth);
+    const auto dstInfo = GetMtlPixelFormatInfo(dst->format, dst->isDepth);
+    const bool differentBlockSize = srcInfo.blockTexelSize.x != dstInfo.blockTexelSize.x || srcInfo.blockTexelSize.y != dstInfo.blockTexelSize.y;
+    // Copies between integer texels and compressed blocks reinterpret bytes.
+    // Stage them on the GPU: legacy Metal rejects a direct format-changing
+    // texture copy, and the native copy must not convert the texel values.
+    const size_t blockColumns = (effectiveCopyWidth + srcInfo.blockTexelSize.x - 1) / srcInfo.blockTexelSize.x;
+    const size_t blockRows = (effectiveCopyHeight + srcInfo.blockTexelSize.y - 1) / srcInfo.blockTexelSize.y;
+    const size_t rowBytes = (blockColumns * srcInfo.bytesPerBlock + 255) & ~size_t(255);
+    const size_t imageBytes = rowBytes * blockRows;
+    NS_STACK_SCOPED MTL::Buffer* blockCopyBuffer = differentBlockSize ? m_device->newBuffer(imageBytes * srcDepth_, MTL::ResourceStorageModePrivate) : nullptr;
+    if (differentBlockSize && !blockCopyBuffer)
+        throw std::runtime_error("Unable to allocate Metal compressed block copy buffer");
+    auto copyRegion = [&](uint32 sourceLayer, uint32 destinationLayer, uint32 sourceZ, uint32 destinationZ, uint32 depth)
+    {
+        const MTL::Origin sourceOrigin(effectiveSrcX, effectiveSrcY, sourceZ);
+        const MTL::Origin destinationOrigin(effectiveDstX, effectiveDstY, destinationZ);
+        const MTL::Size sourceSize(effectiveCopyWidth, effectiveCopyHeight, depth);
+        if (!differentBlockSize)
+        {
+            blitCommandEncoder->copyFromTexture(mtlSrc, sourceLayer, srcMip, sourceOrigin, sourceSize, mtlDst, destinationLayer, dstMip, destinationOrigin);
+            return;
+        }
+        const size_t destinationWidth = std::min(blockColumns * dstInfo.blockTexelSize.x, std::max(size_t(1), mtlDst->width() >> dstMip) - effectiveDstX);
+        const size_t destinationHeight = std::min(blockRows * dstInfo.blockTexelSize.y, std::max(size_t(1), mtlDst->height() >> dstMip) - effectiveDstY);
+        blitCommandEncoder->copyFromTexture(mtlSrc, sourceLayer, srcMip, sourceOrigin, sourceSize, blockCopyBuffer, 0, rowBytes, imageBytes);
+        blitCommandEncoder->copyFromBuffer(blockCopyBuffer, 0, rowBytes, imageBytes, MTL::Size(destinationWidth, destinationHeight, depth), mtlDst, destinationLayer, dstMip, destinationOrigin);
+    };
 
     uint32 srcBaseLayer = 0;
     uint32 dstBaseLayer = 0;
@@ -1051,7 +1071,7 @@ void MetalRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, s
 	}
 
 	// If copying whole textures, we can do a more efficient copy
-    if (effectiveSrcX == 0 && effectiveSrcY == 0 && effectiveDstX == 0 && effectiveDstY == 0 &&
+    if (!differentBlockSize && effectiveSrcX == 0 && effectiveSrcY == 0 && effectiveDstX == 0 && effectiveDstY == 0 &&
         srcOffsetZ == 0 && dstOffsetZ == 0 &&
         effectiveCopyWidth == src->GetMipWidth(srcMip) && effectiveCopyHeight == src->GetMipHeight(srcMip) && srcDepth == src->GetMipDepth(srcMip) &&
         effectiveCopyWidth == dst->GetMipWidth(dstMip) && effectiveCopyHeight == dst->GetMipHeight(dstMip) && dstDepth == dst->GetMipDepth(dstMip) &&
@@ -1065,7 +1085,7 @@ void MetalRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, s
         {
             for (uint32 i = 0; i < srcLayerCount; i++)
             {
-                blitCommandEncoder->copyFromTexture(mtlSrc, srcBaseLayer + i, srcMip, MTL::Origin(effectiveSrcX, effectiveSrcY, srcOffsetZ), MTL::Size(effectiveCopyWidth, effectiveCopyHeight, srcDepth), mtlDst, dstBaseLayer + i, dstMip, MTL::Origin(effectiveDstX, effectiveDstY, dstOffsetZ));
+                copyRegion(srcBaseLayer + i, dstBaseLayer + i, srcOffsetZ, dstOffsetZ, srcDepth);
             }
         }
         else
@@ -1082,7 +1102,7 @@ void MetalRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, s
                 else
                     dstSlice++;
 
-                blitCommandEncoder->copyFromTexture(mtlSrc, srcBaseLayer, srcMip, MTL::Origin(effectiveSrcX, effectiveSrcY, srcOffsetZ), MTL::Size(effectiveCopyWidth, effectiveCopyHeight, 1), mtlDst, dstBaseLayer, dstMip, MTL::Origin(effectiveDstX, effectiveDstY, dstOffsetZ));
+                copyRegion(srcBaseLayer, dstBaseLayer, srcOffsetZ, dstOffsetZ, 1);
             }
         }
     }

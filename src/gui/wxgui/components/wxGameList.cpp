@@ -515,14 +515,15 @@ std::weak_ordering wxGameList::SortComparator(uint64 titleId1, uint64 titleId2, 
 		const auto isFavoriteB = GetConfig().IsGameListFavorite(titleId2);
 		const auto nameA = GetNameByTitleId(titleId1);
 		const auto nameB = GetNameByTitleId(titleId2);
-		return std::tie(isFavoriteB, nameA) <=> std::tie(isFavoriteA, nameB);
+		// Equal column values must not identify different titles as one entry.
+		return std::tie(isFavoriteB, nameA, titleId1) <=> std::tie(isFavoriteA, nameB, titleId2);
 	}
 	case ColumnGameStarted:
-		return titleLastPlayed(titleId1).last_played <=> titleLastPlayed(titleId2).last_played;
+		return std::pair{titleLastPlayed(titleId1).last_played, titleId1} <=> std::pair{titleLastPlayed(titleId2).last_played, titleId2};
 	case ColumnGameTime:
-		return titlePlayMinutes(titleId1) <=> titlePlayMinutes(titleId2);
+		return std::pair{titlePlayMinutes(titleId1), titleId1} <=> std::pair{titlePlayMinutes(titleId2), titleId2};
 	case ColumnRegion:
-		return titleRegion(titleId1) <=> titleRegion(titleId2);
+		return std::pair{titleRegion(titleId1), titleId1} <=> std::pair{titleRegion(titleId2), titleId2};
 	case ColumnTitleID:
 		return titleId1 <=> titleId2;
 	}
