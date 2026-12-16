@@ -174,6 +174,7 @@ enum class IMLOperation : uint8
 	MACRO_LEAVE,			// leaves recompiler and switches to interpeter
 	// debugging
 	MACRO_DEBUGBREAK,	// throws a debugbreak
+	MACRO_MEMORY_BARRIER, // orders guest memory accesses on weakly ordered hosts
 
 	OP_FPR_COPY_PAIR = OP_ASSIGN,
 };

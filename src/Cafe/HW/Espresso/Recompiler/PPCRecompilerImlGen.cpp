@@ -736,11 +736,19 @@ bool PPCRecompilerImlGen_BCSPR(ppcImlGenContext_t* ppcImlGenContext, uint32 opco
 
 bool PPCRecompilerImlGen_ISYNC(ppcImlGenContext_t* ppcImlGenContext, uint32 opcode)
 {
+#if defined(__aarch64__)
+	// Also preserve the acquire ordering of a guest control-dependency/isync pair.
+	ppcImlGenContext->emitInst().make_macro(IMLOperation::MACRO_MEMORY_BARRIER, 0, 0, 0, IMLREG_INVALID);
+#endif
 	return true;
 }
 
 bool PPCRecompilerImlGen_SYNC(ppcImlGenContext_t* ppcImlGenContext, uint32 opcode)
 {
+#if defined(__aarch64__)
+	// Guest barriers must order ordinary loads/stores across host CPU cores.
+	ppcImlGenContext->emitInst().make_macro(IMLOperation::MACRO_MEMORY_BARRIER, 0, 0, 0, IMLREG_INVALID);
+#endif
 	return true;
 }
 
@@ -2472,6 +2480,11 @@ bool PPCRecompiler_decodePPCInstruction(ppcImlGenContext_t* ppcImlGenContext)
 			if (PPCRecompilerImlGen_SRAWI(ppcImlGenContext, opcode) == false)
 				unsupportedInstructionFound = true;
 			break;
+#if defined(__aarch64__)
+		case 854: // EIEIO
+			PPCRecompilerImlGen_SYNC(ppcImlGenContext, opcode);
+			break;
+#endif
 		case 918: // STHBRX
 			if (!PPCRecompilerImlGen_STORE_INDEXED(ppcImlGenContext, opcode, 16, false, false))
 				unsupportedInstructionFound = true;
@@ -3071,6 +3084,7 @@ void PPCRecompiler_SetSegmentsUncertainFlow(ppcImlGenContext_t& ppcImlGenContext
 					break;
 				case IMLOperation::MACRO_DEBUGBREAK:
 				case IMLOperation::MACRO_COUNT_CYCLES:
+				case IMLOperation::MACRO_MEMORY_BARRIER:
 					break;
 				default:
 				cemu_assert_unimplemented();

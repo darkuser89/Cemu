@@ -981,6 +981,11 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 		br(TEMP_GPR1.XReg);
 		return true;
 	}
+	else if (imlInstruction->operation == IMLOperation::MACRO_MEMORY_BARRIER)
+	{
+		dmb(ISH);
+		return true;
+	}
 	else if (imlInstruction->operation == IMLOperation::MACRO_DEBUGBREAK)
 	{
 		brk(0xf000);
