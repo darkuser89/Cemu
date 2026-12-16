@@ -31,13 +31,8 @@ public:
 	RendererShaderMtl(class MetalRenderer* mtlRenderer, ShaderType type, uint64 baseHash, uint64 auxHash, bool isGameShader, bool isGfxPackShader, const std::string& mslCode);
 	virtual ~RendererShaderMtl();
 
-	MTL::Function* GetFunction() const
-	{
-	    return m_function;
-	}
-
     MTL::Library* GetLibrary() const { return m_library; }
-    bool HasCompiledStage() const { return m_library != nullptr || m_function != nullptr; }
+    bool HasCompiledStage() const { return m_library != nullptr; }
 
 	void PreponeCompilation(bool isRenderThread) override;
 	bool IsCompiled() override;
@@ -46,7 +41,6 @@ public:
 private:
     class MetalRenderer* m_mtlr;
 
-	MTL::Function* m_function = nullptr;
     MTL::Library* m_library = nullptr;
 
 	StateSemaphore<COMPILATION_STATE> m_compilationState{ COMPILATION_STATE::NONE };

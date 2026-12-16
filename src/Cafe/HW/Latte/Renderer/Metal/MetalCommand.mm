@@ -86,13 +86,11 @@ struct PassTrace
 struct MetalSubmissionState
 {
     id<MTLDevice> device;
-    id<MTLCommandBuffer> legacy;
     id<MTL4CommandQueue> queue;
     id<MTLSharedEvent> event;
     NSMutableArray<id<MTLDrawable>>* drawables = [NSMutableArray new];
     std::shared_ptr<Slot> slot;
     uint64_t ticket = 0;
-    bool native = false;
     bool batchUploads = true;
     bool serialSubmissions = false;
     bool reuseArgumentTables = true;
@@ -205,7 +203,6 @@ void Complete(const std::shared_ptr<MetalSubmissionState>& state, NSError* error
             state->start = start;
             state->end = end;
             [state->drawables removeAllObjects];
-            state->legacy = nil;
             if (state->slot)
             {
                 // Idle slots may never be reused after a loading burst. A
@@ -251,7 +248,6 @@ void CompleteNative(const std::shared_ptr<MetalSubmissionState>& state, id<MTL4C
 struct MetalCommandQueue::Impl
 {
     id<MTLDevice> device;
-    id<MTLCommandQueue> legacy;
     id<MTL4CommandQueue> native;
     id<MTLSharedEvent> event;
     uint64_t ticket = 0;
@@ -263,29 +259,26 @@ struct MetalCommandQueue::Impl
     std::shared_ptr<PassTrace> passTrace;
     std::shared_ptr<CompletionOrder> completionOrder = std::make_shared<CompletionOrder>();
 };
-MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m_impl(std::make_unique<Impl>())
+MetalCommandQueue::MetalCommandQueue(MTL::Device* device) : m_impl(std::make_unique<Impl>())
 {
     @autoreleasepool
     {
         m_impl->device = Obj(device);
-        // Diagnostic A/B switch; one executable retains the conservative path.
         m_impl->batchUploads = std::getenv("CEMUX_METAL_SERIAL_UPLOADS") == nullptr;
         m_impl->serialSubmissions = std::getenv("CEMUX_METAL_SERIAL_SUBMISSIONS") != nullptr;
         m_impl->reuseArgumentTables = std::getenv("CEMUX_METAL_FRESH_ARGUMENT_TABLES") == nullptr;
-        if (preferNative && [m_impl->device supportsFamily:MTLGPUFamilyMetal4])
-            m_impl->native = [m_impl->device newMTL4CommandQueue];
-        if (!m_impl->native) m_impl->legacy = [m_impl->device newCommandQueue];
-        if (!m_impl->native || m_impl->serialSubmissions)
+        if (![m_impl->device supportsFamily:MTLGPUFamilyMetal4])
+            throw std::runtime_error("CemuX requires a Metal 4 capable GPU");
+        m_impl->native = [m_impl->device newMTL4CommandQueue];
+        if (m_impl->serialSubmissions)
             m_impl->event = [m_impl->device newSharedEvent];
-        if ((!m_impl->native && !m_impl->legacy) ||
-            ((!m_impl->native || m_impl->serialSubmissions) && !m_impl->event))
-            throw std::runtime_error("Metal command queue creation failed");
-        if (m_impl->native)
-            if (const char* path = std::getenv("CEMUX_METAL_PASS_TRACE"))
-            {
-                auto trace = std::make_shared<PassTrace>(path, m_impl->device);
-                if (trace->file && trace->frequency) m_impl->passTrace = std::move(trace);
-            }
+        if (!m_impl->native || (m_impl->serialSubmissions && !m_impl->event))
+            throw std::runtime_error("Metal 4 command queue creation failed");
+        if (const char* path = std::getenv("CEMUX_METAL_PASS_TRACE"))
+        {
+            auto trace = std::make_shared<PassTrace>(path, m_impl->device);
+            if (trace->file && trace->frequency) m_impl->passTrace = std::move(trace);
+        }
     }
 }
 MetalCommandQueue::~MetalCommandQueue()
@@ -298,7 +291,6 @@ MetalCommandQueue::~MetalCommandQueue()
         if (slot->completion) slot->completion->slot.reset();
     }
 }
-bool MetalCommandQueue::IsNative() const { return m_impl->native != nil; }
 MetalSubmission* MetalCommandQueue::NewSubmission()
 {
     @autoreleasepool
@@ -308,57 +300,49 @@ MetalSubmission* MetalCommandQueue::NewSubmission()
         auto state = std::make_shared<MetalSubmissionState>();
         state->device = m_impl->device;
         state->event = m_impl->event;
-        state->native = IsNative();
         state->batchUploads = m_impl->batchUploads;
         state->serialSubmissions = m_impl->serialSubmissions;
         state->reuseArgumentTables = m_impl->reuseArgumentTables;
         state->passTrace = m_impl->passTrace;
         state->completionOrder = m_impl->completionOrder;
         state->ticket = ++m_impl->ticket;
-        if (state->native)
+        std::shared_ptr<Slot> slot;
+        for (auto& candidate : m_impl->slots)
+            if (!candidate->busy.load(std::memory_order_acquire)) { slot = candidate; break; }
+        if (!slot && m_impl->slots.size() >= 32)
         {
-            std::shared_ptr<Slot> slot;
-            for (auto& candidate : m_impl->slots)
-                if (!candidate->busy.load(std::memory_order_acquire)) { slot = candidate; break; }
-            if (!slot && m_impl->slots.size() >= 32)
-            {
-                slot = m_impl->slots.front();
-                Wait(slot->completion);
-            }
-            if (!slot)
-            {
-                slot = std::make_shared<Slot>();
-                slot->buffer = [m_impl->device newCommandBuffer];
-                slot->allocator = [m_impl->device newCommandAllocator];
-                NSError* error = nil;
-                slot->residency = [m_impl->device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
-                if (!slot->buffer || !slot->allocator || !slot->residency)
-                    throw std::runtime_error("Metal command allocator creation failed");
-                // Diagnostic heaps are bounded independently of in-flight work.
-                // Unprofiled slots continue normally if the budget is exhausted.
-                if (state->passTrace && state->passTrace->heapAttempts++ < 8)
-                {
-                    auto descriptor = [MTL4CounterHeapDescriptor new];
-                    descriptor.type = MTL4CounterHeapTypeTimestamp;
-                    descriptor.count = 2048;
-                    slot->counterHeap = [m_impl->device newCounterHeapWithDescriptor:descriptor error:&error];
-                }
-                m_impl->slots.push_back(slot);
-            }
-            slot->Reset();
-            slot->busy.store(true, std::memory_order_release);
-            slot->completion = state;
-            state->slot = slot;
-            state->queue = m_impl->native;
-            if (state->serialSubmissions && state->ticket > 1)
-                [state->queue waitForEvent:state->event value:state->ticket - 1];
-            [slot->buffer beginCommandBufferWithAllocator:slot->allocator];
+            slot = m_impl->slots.front();
+            Wait(slot->completion);
         }
-        else
+        if (!slot)
         {
-            state->legacy = [m_impl->legacy commandBuffer];
-            if (state->ticket > 1) [state->legacy encodeWaitForEvent:state->event value:state->ticket - 1];
+            slot = std::make_shared<Slot>();
+            slot->buffer = [m_impl->device newCommandBuffer];
+            slot->allocator = [m_impl->device newCommandAllocator];
+            NSError* error = nil;
+            slot->residency = [m_impl->device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+            if (!slot->buffer || !slot->allocator || !slot->residency)
+                throw std::runtime_error("Metal command allocator creation failed");
+            // Diagnostic heaps are bounded independently of in-flight work.
+            // Unprofiled slots continue normally if the budget is exhausted.
+            if (state->passTrace && state->passTrace->heapAttempts++ < 8)
+            {
+                auto descriptor = [MTL4CounterHeapDescriptor new];
+                descriptor.type = MTL4CounterHeapTypeTimestamp;
+                descriptor.count = 2048;
+                slot->counterHeap = [m_impl->device newCounterHeapWithDescriptor:descriptor error:&error];
+            }
+            m_impl->slots.push_back(slot);
         }
+        slot->Reset();
+        slot->busy.store(true, std::memory_order_release);
+        slot->completion = state;
+        state->slot = slot;
+        state->queue = m_impl->native;
+        if (state->serialSubmissions && state->ticket > 1)
+            [state->queue waitForEvent:state->event value:state->ticket - 1];
+        [slot->buffer beginCommandBufferWithAllocator:slot->allocator];
+
         m_impl->last = state;
         return new MetalSubmission(std::move(state));
     }
@@ -367,7 +351,6 @@ MetalSubmission::MetalSubmission(std::shared_ptr<MetalSubmissionState> state) : 
 MetalSubmission::~MetalSubmission() = default;
 MetalSubmission* MetalSubmission::retain() { m_references.fetch_add(1, std::memory_order_relaxed); return this; }
 void MetalSubmission::release() { if (m_references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
-bool MetalSubmission::IsNative() const { return m_state->native; }
 MTL::Device* MetalSubmission::device() const { return (MTL::Device*)(__bridge void*)m_state->device; }
 MTL::CommandBufferStatus MetalSubmission::status() const { return m_state->status.load(std::memory_order_acquire); }
 void MetalSubmission::waitUntilCompleted()
@@ -391,12 +374,12 @@ void MetalSubmission::addCompletedHandler(std::function<void()> handler)
 }
 void MetalSubmission::waitForDrawable(CA::MetalDrawable* drawable)
 {
-    if (IsNative()) { m_state->slot->Keep(Obj(drawable)); [m_state->queue waitForDrawable:Obj(drawable)]; }
+    m_state->slot->Keep(Obj(drawable));
+    [m_state->queue waitForDrawable:Obj(drawable)];
 }
 void MetalSubmission::presentDrawable(CA::MetalDrawable* drawable)
 {
-    if (IsNative()) [m_state->drawables addObject:Obj(drawable)];
-    else [m_state->legacy presentDrawable:Obj(drawable)];
+    [m_state->drawables addObject:Obj(drawable)];
 }
 void MetalSubmission::commit()
 {
@@ -404,34 +387,25 @@ void MetalSubmission::commit()
     auto state = m_state;
     state->committed = true;
     state->status.store(MTL::CommandBufferStatusCommitted, std::memory_order_release);
-    if (IsNative())
+    auto slot = state->slot;
+    NSArray<id<MTLDrawable>>* drawables = [state->drawables copy];
+    [slot->residency commit];
+    [slot->buffer useResidencySet:slot->residency];
+    [slot->buffer endCommandBuffer];
+    MTL4CommitOptions* options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) { CompleteNative(state, feedback); }];
+    id<MTL4CommandBuffer> buffers[] = {slot->buffer};
     {
-        auto slot = state->slot;
-        NSArray<id<MTLDrawable>>* drawables = [state->drawables copy];
-        [slot->residency commit];
-        [slot->buffer useResidencySet:slot->residency];
-        [slot->buffer endCommandBuffer];
-        MTL4CommitOptions* options = [MTL4CommitOptions new];
-        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) { CompleteNative(state, feedback); }];
-        id<MTL4CommandBuffer> buffers[] = {slot->buffer};
-        {
-            std::lock_guard lock(state->completionOrder->mutex);
-            state->completionOrder->pending.push_back(state);
-        }
-        [state->queue commit:buffers count:1 options:options];
-        // Every encoder retains its explicit same-queue consumer barrier. The
-        // per-buffer event pair only duplicated those dependencies; keep it as
-        // an opt-in comparison path, not an extra GPU-wide synchronization point.
-        if (state->serialSubmissions)
-            [state->queue signalEvent:state->event value:state->ticket];
-        for (id<MTLDrawable> drawable in drawables) { [state->queue signalDrawable:drawable]; [drawable present]; }
+        std::lock_guard lock(state->completionOrder->mutex);
+        state->completionOrder->pending.push_back(state);
     }
-    else
-    {
-        [state->legacy encodeSignalEvent:state->event value:state->ticket];
-        [state->legacy addCompletedHandler:^(id<MTLCommandBuffer> buffer) { Complete(state, buffer.error, buffer.GPUStartTime, buffer.GPUEndTime); }];
-        [state->legacy commit];
-    }
+    [state->queue commit:buffers count:1 options:options];
+    // Every encoder retains its explicit same-queue consumer barrier. The
+    // per-buffer event pair only duplicated those dependencies; keep it as
+    // an opt-in comparison path, not an extra GPU-wide synchronization point.
+    if (state->serialSubmissions)
+        [state->queue signalEvent:state->event value:state->ticket];
+    for (id<MTLDrawable> drawable in drawables) { [state->queue signalDrawable:drawable]; [drawable present]; }
 }
 
 struct MetalEncoder::Impl
@@ -472,7 +446,7 @@ struct MetalEncoder::Impl
         state->passSamples.push_back({type, width, height});
         TraceTimestamp(false);
     }
-    void Keep(id object) { if (state->native) state->slot->Keep(object); }
+    void Keep(id object) { state->slot->Keep(object); }
     id<MTL4ArgumentTable> Table(size_t stage)
     {
         if (!tables[stage])
@@ -502,7 +476,7 @@ struct MetalEncoder::Impl
     }
     void RecycleTables()
     {
-        if (!state->native || !state->reuseArgumentTables) return;
+        if (!state->reuseArgumentTables) return;
         auto& available = state->slot->freeArgumentTables;
         for (size_t stage = 0; stage < 4; ++stage)
         {
@@ -524,12 +498,11 @@ struct MetalEncoder::Impl
     {
         uploadSource = nil;
         uploadTarget = nil;
-        if (state->native) [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     }
     void BufferCopyBarrier(id<MTLBuffer> source, id<MTLBuffer> target, size_t offset, size_t length)
     {
         ++state->copies.bufferCopies;
-        if (!state->native) return;
         const bool validEnd = length <= std::numeric_limits<size_t>::max() - offset;
         if (validEnd && source == uploadSource && target == uploadTarget && offset >= uploadEnd)
         {
@@ -562,31 +535,22 @@ void MetalEncoder::endEncoding()
 }
 void MetalEncoder::setLabel(NS::String* label)
 {
-    if (m_impl->state->native) [(id<MTL4CommandEncoder>)m_impl->encoder insertDebugSignpost:Obj(label)];
-    else [(id<MTLCommandEncoder>)m_impl->encoder setLabel:Obj(label)];
+    [(id<MTL4CommandEncoder>)m_impl->encoder insertDebugSignpost:Obj(label)];
 }
 MetalEncoder* MetalSubmission::blitCommandEncoder()
 {
     auto impl = std::make_unique<MetalEncoder::Impl>(); impl->state = m_state; impl->blit = true;
-    if (IsNative())
-    {
-        impl->encoder = [m_state->slot->buffer computeCommandEncoder];
-        [(id<MTL4ComputeCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-        impl->BeginTrace("blit");
-    }
-    else impl->encoder = [m_state->legacy blitCommandEncoder];
+    impl->encoder = [m_state->slot->buffer computeCommandEncoder];
+    [(id<MTL4ComputeCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    impl->BeginTrace("blit");
     return new MetalEncoder(std::move(impl));
 }
 MetalEncoder* MetalSubmission::computeCommandEncoder()
 {
     auto impl = std::make_unique<MetalEncoder::Impl>(); impl->state = m_state;
-    if (IsNative())
-    {
-        impl->encoder = [m_state->slot->buffer computeCommandEncoder];
-        [(id<MTL4ComputeCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-        impl->BeginTrace("compute");
-    }
-    else impl->encoder = [m_state->legacy computeCommandEncoder];
+    impl->encoder = [m_state->slot->buffer computeCommandEncoder];
+    [(id<MTL4ComputeCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    impl->BeginTrace("compute");
     return new MetalEncoder(std::move(impl));
 }
 MetalEncoder* MetalSubmission::renderCommandEncoder(MTL::RenderPassDescriptor* descriptor)
@@ -608,52 +572,48 @@ MetalEncoder* MetalSubmission::renderCommandEncoder(MTL::RenderPassDescriptor* d
     for (size_t i = 0; i < 8; ++i) includeAttachment(source.colorAttachments[i]);
     includeAttachment(source.depthAttachment);
     includeAttachment(source.stencilAttachment);
-    if (IsNative())
+    auto target = [MTL4RenderPassDescriptor new];
+    for (size_t i = 0; i < 8; ++i)
     {
-        auto target = [MTL4RenderPassDescriptor new];
-        for (size_t i = 0; i < 8; ++i)
-        {
-            target.colorAttachments[i] = source.colorAttachments[i];
-            impl->Keep(source.colorAttachments[i].texture);
-            impl->Keep(source.colorAttachments[i].resolveTexture);
-        }
-        target.depthAttachment = source.depthAttachment;
-        target.stencilAttachment = source.stencilAttachment;
-        target.visibilityResultBuffer = source.visibilityResultBuffer;
-        target.renderTargetArrayLength = source.renderTargetArrayLength;
-        target.renderTargetWidth = source.renderTargetWidth;
-        target.renderTargetHeight = source.renderTargetHeight;
-        target.defaultRasterSampleCount = source.defaultRasterSampleCount;
-        target.visibilityResultType = source.visibilityResultType;
-        target.imageblockSampleLength = source.imageblockSampleLength;
-        target.threadgroupMemoryLength = source.threadgroupMemoryLength;
-        target.tileWidth = source.tileWidth;
-        target.tileHeight = source.tileHeight;
-        target.rasterizationRateMap = source.rasterizationRateMap;
-        impl->Keep(source.rasterizationRateMap);
-        const NSUInteger sampleCount = [source getSamplePositions:nullptr count:0];
-        if (sampleCount)
-        {
-            std::vector<MTLSamplePosition> positions(sampleCount);
-            [source getSamplePositions:positions.data() count:sampleCount];
-            [target setSamplePositions:positions.data() count:sampleCount];
-        }
-        impl->Keep(source.depthAttachment.texture);
-        impl->Keep(source.depthAttachment.resolveTexture);
-        impl->Keep(source.stencilAttachment.texture);
-        impl->Keep(source.stencilAttachment.resolveTexture);
-        impl->Keep(source.visibilityResultBuffer);
-        impl->encoder = [m_state->slot->buffer renderCommandEncoderWithDescriptor:target];
-        [(id<MTL4RenderCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
-        if (m_state->passTrace)
-        {
-            id<MTLTexture> output = source.depthAttachment.texture;
-            for (size_t i = 0; i < 8; ++i)
-                if (source.colorAttachments[i].texture) { output = source.colorAttachments[i].texture; break; }
-            impl->BeginTrace("render", output.width, output.height);
-        }
+        target.colorAttachments[i] = source.colorAttachments[i];
+        impl->Keep(source.colorAttachments[i].texture);
+        impl->Keep(source.colorAttachments[i].resolveTexture);
     }
-    else impl->encoder = [m_state->legacy renderCommandEncoderWithDescriptor:source];
+    target.depthAttachment = source.depthAttachment;
+    target.stencilAttachment = source.stencilAttachment;
+    target.visibilityResultBuffer = source.visibilityResultBuffer;
+    target.renderTargetArrayLength = source.renderTargetArrayLength;
+    target.renderTargetWidth = source.renderTargetWidth;
+    target.renderTargetHeight = source.renderTargetHeight;
+    target.defaultRasterSampleCount = source.defaultRasterSampleCount;
+    target.visibilityResultType = source.visibilityResultType;
+    target.imageblockSampleLength = source.imageblockSampleLength;
+    target.threadgroupMemoryLength = source.threadgroupMemoryLength;
+    target.tileWidth = source.tileWidth;
+    target.tileHeight = source.tileHeight;
+    target.rasterizationRateMap = source.rasterizationRateMap;
+    impl->Keep(source.rasterizationRateMap);
+    const NSUInteger sampleCount = [source getSamplePositions:nullptr count:0];
+    if (sampleCount)
+    {
+        std::vector<MTLSamplePosition> positions(sampleCount);
+        [source getSamplePositions:positions.data() count:sampleCount];
+        [target setSamplePositions:positions.data() count:sampleCount];
+    }
+    impl->Keep(source.depthAttachment.texture);
+    impl->Keep(source.depthAttachment.resolveTexture);
+    impl->Keep(source.stencilAttachment.texture);
+    impl->Keep(source.stencilAttachment.resolveTexture);
+    impl->Keep(source.visibilityResultBuffer);
+    impl->encoder = [m_state->slot->buffer renderCommandEncoderWithDescriptor:target];
+    [(id<MTL4RenderCommandEncoder>)impl->encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    if (m_state->passTrace)
+    {
+        id<MTLTexture> output = source.depthAttachment.texture;
+        for (size_t i = 0; i < 8; ++i)
+            if (source.colorAttachments[i].texture) { output = source.colorAttachments[i].texture; break; }
+        impl->BeginTrace("render", output.width, output.height);
+    }
     return new MetalEncoder(std::move(impl));
 }
 #define RENDER ((id<MTL4RenderCommandEncoder>)m_impl->encoder)
@@ -677,20 +637,15 @@ void MetalEncoder::setStencilReferenceValues(uint32_t f,uint32_t b) { [RENDER se
 void MetalEncoder::setVisibilityResultMode(MTL::VisibilityResultMode mode,size_t offset) { [RENDER setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:offset]; }
 #define STAGE(Name, Index) \
 void MetalEncoder::set##Name##Buffer(MTL::Buffer* b,size_t offset,size_t index) { \
- if (m_impl->state->native) { id<MTLBuffer> buffer=Obj(b);m_impl->Keep(buffer);m_impl->bufferBindings[Index]|=1u<<index;const auto address=buffer.gpuAddress;m_impl->bases[Index][index]=address;[m_impl->Table(Index) setAddress:buffer ? address+offset : 0 atIndex:index]; } \
- else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##Buffer:Obj(b) offset:offset atIndex:index]; } \
+ id<MTLBuffer> buffer=Obj(b);m_impl->Keep(buffer);m_impl->bufferBindings[Index]|=1u<<index;const auto address=buffer.gpuAddress;m_impl->bases[Index][index]=address;[m_impl->Table(Index) setAddress:buffer ? address+offset : 0 atIndex:index]; } \
 void MetalEncoder::set##Name##BufferOffset(size_t offset,size_t index) { \
- if(m_impl->state->native) { m_impl->bufferBindings[Index]|=1u<<index;[m_impl->Table(Index) setAddress:m_impl->bases[Index][index]+offset atIndex:index]; } \
- else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##BufferOffset:offset atIndex:index]; } \
+ m_impl->bufferBindings[Index]|=1u<<index;[m_impl->Table(Index) setAddress:m_impl->bases[Index][index]+offset atIndex:index]; } \
 void MetalEncoder::set##Name##Bytes(const void* data,size_t length,size_t index) { \
- if(m_impl->state->native) { auto allocation=m_impl->state->slot->Upload(m_impl->state->device,data,length);set##Name##Buffer((MTL::Buffer*)(__bridge void*)allocation.first,allocation.second,index); } \
- else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##Bytes:data length:length atIndex:index]; } \
+ auto allocation=m_impl->state->slot->Upload(m_impl->state->device,data,length);set##Name##Buffer((MTL::Buffer*)(__bridge void*)allocation.first,allocation.second,index); } \
 void MetalEncoder::set##Name##Texture(MTL::Texture* t,size_t index) { \
- if(m_impl->state->native) { id<MTLTexture> texture=Obj(t);m_impl->Keep(texture);m_impl->textureBindings[Index]|=1u<<index;[m_impl->Table(Index) setTexture:texture.gpuResourceID atIndex:index]; } \
- else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##Texture:Obj(t) atIndex:index]; } \
+ id<MTLTexture> texture=Obj(t);m_impl->Keep(texture);m_impl->textureBindings[Index]|=1u<<index;[m_impl->Table(Index) setTexture:texture.gpuResourceID atIndex:index]; } \
 void MetalEncoder::set##Name##SamplerState(MTL::SamplerState* s,size_t index) { \
- if(m_impl->state->native) { id<MTLSamplerState> sampler=Obj(s);m_impl->Keep(sampler);m_impl->samplerBindings[Index]|=1u<<index;[m_impl->Table(Index) setSamplerState:sampler.gpuResourceID atIndex:index]; } \
- else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##SamplerState:Obj(s) atIndex:index]; }
+ id<MTLSamplerState> sampler=Obj(s);m_impl->Keep(sampler);m_impl->samplerBindings[Index]|=1u<<index;[m_impl->Table(Index) setSamplerState:sampler.gpuResourceID atIndex:index]; }
 STAGE(Vertex,0)
 STAGE(Object,1)
 STAGE(Mesh,2)
@@ -701,21 +656,17 @@ void MetalEncoder::drawPrimitives(MTL::PrimitiveType type,size_t start,size_t co
 void MetalEncoder::drawIndexedPrimitives(MTL::PrimitiveType type,size_t count,MTL::IndexType format,MTL::Buffer* buffer,size_t offset,size_t instances,intptr_t baseVertex,size_t baseInstance)
 {
     id<MTLBuffer> indices=Obj(buffer);m_impl->Keep(indices);
-    if(m_impl->state->native)
-        [RENDER drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:count indexType:(MTLIndexType)format indexBuffer:indices.gpuAddress+offset indexBufferLength:indices.length-offset instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance];
-    else [(id<MTLRenderCommandEncoder>)m_impl->encoder drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:count indexType:(MTLIndexType)format indexBuffer:indices indexBufferOffset:offset instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance];
+    [RENDER drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:count indexType:(MTLIndexType)format indexBuffer:indices.gpuAddress+offset indexBufferLength:indices.length-offset instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance];
 }
 void MetalEncoder::drawMeshThreadgroups(MTL::Size groups,MTL::Size objects,MTL::Size meshes)
 { [RENDER drawMeshThreadgroups:NativeSize(groups) threadsPerObjectThreadgroup:NativeSize(objects) threadsPerMeshThreadgroup:NativeSize(meshes)]; }
 void MetalEncoder::memoryBarrier(const MTL::Resource* const* resources,size_t count,MTL::RenderStages after,MTL::RenderStages before)
 {
-    if(m_impl->state->native) [RENDER barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before visibilityOptions:MTL4VisibilityOptionDevice];
-    else ((MTL::RenderCommandEncoder*)(__bridge void*)m_impl->encoder)->memoryBarrier(resources, count, after, before);
+    [RENDER barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before visibilityOptions:MTL4VisibilityOptionDevice];
 }
 #undef RENDER
 #define BLIT ((id<MTL4ComputeCommandEncoder>)m_impl->encoder)
-// Copy selectors are shared with the legacy blit encoder; the native path uses
-// the compute encoder and explicit dependencies rather than implicit tracking.
+// Metal 4 copies use the compute encoder with explicit dependencies.
 void MetalEncoder::copyFromBuffer(MTL::Buffer* src,size_t so,MTL::Buffer* dst,size_t d,size_t length)
 { m_impl->Keep(Obj(src));m_impl->Keep(Obj(dst));m_impl->BufferCopyBarrier(Obj(src),Obj(dst),d,length);[BLIT copyFromBuffer:Obj(src) sourceOffset:so toBuffer:Obj(dst) destinationOffset:d size:length]; }
 void MetalEncoder::copyFromBuffer(MTL::Buffer* src,size_t offset,size_t row,size_t image,MTL::Size size,MTL::Texture* dst,size_t slice,size_t level,MTL::Origin origin,MTL::BlitOption options)

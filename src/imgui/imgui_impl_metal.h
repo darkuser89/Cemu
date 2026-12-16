@@ -45,7 +45,7 @@ IMGUI_IMPL_API void ImGui_ImplMetal_DestroyDeviceObjects();
 
 #ifdef IMGUI_IMPL_METAL_CPP
 class Metal4Compiler;
-// Optional compiler owned by the renderer; set after Init and before NewFrame.
+// Required Metal 4 compiler owned by the renderer; set after Init and before NewFrame.
 IMGUI_IMPL_API void ImGui_ImplMetal_SetCompiler(Metal4Compiler* compiler);
 #include <Metal/Metal.hpp>
 #ifndef __OBJC__

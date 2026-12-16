@@ -241,8 +241,6 @@ RendererShaderMtl::~RendererShaderMtl()
         }
     }
     m_compilationState.waitUntilValue(COMPILATION_STATE::DONE);
-    if (m_function)
-        m_function->release();
     if (m_library)
         m_library->release();
 }
@@ -251,7 +249,7 @@ void RendererShaderMtl::PreponeCompilation(bool isRenderThread)
 {
     const bool loading = s_isLoadingShadersMtl.load(std::memory_order_relaxed);
     MetalCompileProfile::Scope profile(MetalCompileProfile::Kind::ShaderPrepone,
-        (m_mtlr->GetMetal4Compiler() ? MetalCompileProfile::Native : 0) |
+        MetalCompileProfile::Native |
         (loading ? MetalCompileProfile::Loading : (isRenderThread ? MetalCompileProfile::RenderThread : 0)) |
         (m_isGameShader ? MetalCompileProfile::GameShader : 0), m_baseHash, m_auxHash, static_cast<uint64_t>(m_type));
 	shaderMtlThreadPool.s_compilationQueueMutex.lock();
@@ -287,7 +285,7 @@ bool RendererShaderMtl::IsCompiled()
 bool RendererShaderMtl::WaitForCompiled()
 {
     MetalCompileProfile::Scope profile(MetalCompileProfile::Kind::ShaderWait,
-        (m_mtlr->GetMetal4Compiler() ? MetalCompileProfile::Native : 0) |
+        MetalCompileProfile::Native |
         (s_isLoadingShadersMtl.load(std::memory_order_relaxed) ? MetalCompileProfile::Loading : 0) |
         (m_isGameShader ? MetalCompileProfile::GameShader : 0), m_baseHash, m_auxHash, static_cast<uint64_t>(m_type));
 	m_compilationState.waitUntilValue(COMPILATION_STATE::DONE);
@@ -302,7 +300,7 @@ bool RendererShaderMtl::ShouldCountCompilation() const
 MTL::Library* RendererShaderMtl::LibraryFromSource()
 {
     MetalCompileProfile::Scope profile(MetalCompileProfile::Kind::Library,
-        (m_mtlr->GetMetal4Compiler() ? MetalCompileProfile::Native : 0) |
+        MetalCompileProfile::Native |
         (s_isLoadingShadersMtl.load(std::memory_order_relaxed) ? MetalCompileProfile::Loading : 0) |
         (m_isGameShader ? MetalCompileProfile::GameShader : 0), m_baseHash, m_auxHash, static_cast<uint64_t>(m_type));
     NS_STACK_SCOPED auto pool = NS::AutoreleasePool::alloc()->init();
@@ -317,45 +315,16 @@ MTL::Library* RendererShaderMtl::LibraryFromSource()
         options->setPreserveInvariance(true);
     }
 
-    if (auto* compiler = m_mtlr->GetMetal4Compiler())
+    auto result = m_mtlr->GetMetal4Compiler()->CompileLibraryAsync(m_mslCode, options).get();
+    if (!result.library)
     {
-        auto result = compiler->CompileLibraryAsync(m_mslCode, options).get();
-        if (!result.library)
-        {
-            cemuLog_log(LogType::Force, "failed to create Metal 4 library: {} -> {}", result.error, m_mslCode);
-            return nullptr;
-        }
-        // Match newLibrary's +1 ownership after LibraryResult goes out of scope.
-        return static_cast<MTL::Library*>(result.library.get())->retain();
-    }
-
-    NS::Error* error = nullptr;
-	MTL::Library* library = m_mtlr->GetDevice()->newLibrary(ToNSString(m_mslCode), options, &error);
-	if (error)
-    {
-        cemuLog_log(LogType::Force, "failed to create library from source: {} -> {}", error->localizedDescription()->utf8String(), m_mslCode.c_str());
+        cemuLog_log(LogType::Force, "failed to create Metal 4 library: {} -> {}", result.error, m_mslCode);
         return nullptr;
     }
-
-    return library;
+    return static_cast<MTL::Library*>(result.library.get())->retain();
 }
 
-/*
-MTL::Library* RendererShaderMtl::LibraryFromAIR(std::span<uint8> data)
-{
-    dispatch_data_t dispatchData = dispatch_data_create(data.data(), data.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 
-    NS::Error* error = nullptr;
-	MTL::Library* library = m_mtlr->GetDevice()->newLibrary(dispatchData, &error);
-	if (error)
-    {
-        cemuLog_log(LogType::Force, "failed to create library from AIR: {}", error->localizedDescription()->utf8String());
-        return nullptr;
-    }
-
-    return library;
-}
-*/
 
 void RendererShaderMtl::CompileInternal()
 {
@@ -395,15 +364,8 @@ void RendererShaderMtl::CompileInternal()
         */
     }
 
-    // Metal 4 builds function descriptors from the library, rather than from
-    // MTLFunction. The reference renderer keeps its original ownership behavior.
-    if (m_mtlr->GetMetal4Compiler())
-        m_library = library;
-    else
-    {
-        m_function = library->newFunction(ToNSString("main0"));
-        library->release();
-    }
+    // Metal 4 function descriptors retain their stage library.
+    m_library = library;
 
 	// Count shader compilation
 	if (ShouldCountCompilation())

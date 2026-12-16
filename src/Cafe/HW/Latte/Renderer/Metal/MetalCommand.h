@@ -22,7 +22,6 @@ public:
     };
     MetalSubmission* retain();
     void release();
-    bool IsNative() const;
     MTL::Device* device() const;
     MTL::CommandBufferStatus status() const;
     void waitUntilCompleted();
@@ -51,18 +50,17 @@ private:
 class MetalCommandQueue
 {
 public:
-    MetalCommandQueue(MTL::Device* device, bool preferNative);
+    explicit MetalCommandQueue(MTL::Device* device);
     ~MetalCommandQueue();
     MetalCommandQueue(const MetalCommandQueue&) = delete;
     MetalCommandQueue& operator=(const MetalCommandQueue&) = delete;
-    bool IsNative() const;
     MetalSubmission* NewSubmission();
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
 
-// The legacy and Metal 4 branches intentionally share the emulated GPU state.
+// Records emulated GPU work exclusively through Metal 4 encoders.
 class MetalEncoder
 {
 public:

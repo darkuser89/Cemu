@@ -72,6 +72,8 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
         case 0x0005000010136A00: // EUR (TODO: check)
         case 0x0005000010136B00: // EUR (TODO: check)
         case 0x000500001011C500: // USA (TODO: check)
+        // LEGO The Hobbit (multipass depth requires matching vertex positions)
+        case 0x0005000010168D00: // EUR
         // LEGO STAR WARS: The Force Awakens
         case 0x00050000101DAA00: // EUR
         case 0x00050000101DAB00: // USA
@@ -177,28 +179,17 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
 
     CheckForPixelFormatSupport(m_pixelFormatSupport);
 
-    // Keep the original compiler available for controlled comparisons and fallback.
-    const char* legacyMetal = std::getenv("CEMUX_METAL_LEGACY");
-    if (!legacyMetal || std::string_view(legacyMetal) != "1")
-    {
-        Metal4Compiler::CacheOptions archiveOptions;
-        archiveOptions.directory = ActiveSettings::GetCachePath("shaderCache/driver/metal4").string();
-        archiveOptions.namespaceKey = fmt::format("{:016x}-{:016x}", CafeSystem::GetForegroundTitleId(), m_device->registryID());
-        auto compiler = std::make_unique<Metal4Compiler>(m_device, archiveOptions);
-        if (compiler->IsAvailable())
-        {
-            m_metal4Compiler = std::move(compiler);
-            cemuLog_log(LogType::Force, "Metal: using Metal 4 shader library compiler");
-        }
-        else if (!compiler->GetError().empty())
-            cemuLog_log(LogType::Force, "Metal: using reference compiler: {}", compiler->GetError());
-    }
+    Metal4Compiler::CacheOptions archiveOptions;
+    archiveOptions.directory = ActiveSettings::GetCachePath("shaderCache/driver/metal4").string();
+    archiveOptions.namespaceKey = fmt::format("{:016x}-{:016x}", CafeSystem::GetForegroundTitleId(), m_device->registryID());
+    m_metal4Compiler = std::make_unique<Metal4Compiler>(m_device, archiveOptions);
+    if (!m_metal4Compiler->IsAvailable())
+        throw std::runtime_error("CemuX requires Metal 4: " + m_metal4Compiler->GetError());
+    cemuLog_log(LogType::Force, "Metal: using Metal 4 shader library compiler");
 
-    // Command queue
-    m_commandQueue = new MetalCommandQueue(m_device, m_metal4Compiler != nullptr);
-    m_deferOverlayEncoder = m_commandQueue->IsNative() && !std::getenv("CEMUX_METAL_EAGER_OVERLAY");
-    cemuLog_log(LogType::Force, "Metal command queue: {}", m_commandQueue->IsNative() ? "Metal 4" : "reference");
-
+    m_commandQueue = new MetalCommandQueue(m_device);
+    m_deferOverlayEncoder = !std::getenv("CEMUX_METAL_EAGER_OVERLAY");
+    cemuLog_log(LogType::Force, "Metal command queue: Metal 4");
 
     // Resources
     NS_STACK_SCOPED MTL::SamplerDescriptor* samplerDescriptor = MTL::SamplerDescriptor::alloc()->init();
@@ -265,34 +256,14 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
 
     // Utility shader library
 
-    // Create the library
-    NS::Error* error = nullptr;
-    MTL::Library* compiledUtilityLibrary = nullptr;
-    if (auto* compiler = GetMetal4Compiler())
-    {
-        auto result = compiler->CompileLibraryAsync(utilityShaderSource, nullptr).get();
-        if (!result.library)
-            throw std::runtime_error("Unable to create Metal 4 utility library: " + result.error);
-        compiledUtilityLibrary = static_cast<MTL::Library*>(result.library.get())->retain();
-        m_utilityLibrary = compiledUtilityLibrary->retain();
-    }
-    else
-        compiledUtilityLibrary = m_device->newLibrary(ToNSString(utilityShaderSource), nullptr, &error);
-    NS_STACK_SCOPED MTL::Library* utilityLibrary = compiledUtilityLibrary;
-	if (error)
-    {
-        cemuLog_log(LogType::Force, "failed to create utility library (error: {})", error->localizedDescription()->utf8String());
-    }
+    auto utilityResult = GetMetal4Compiler()->CompileLibraryAsync(utilityShaderSource, nullptr).get();
+    if (!utilityResult.library)
+        throw std::runtime_error("Unable to create Metal 4 utility library: " + utilityResult.error);
+    m_utilityLibrary = static_cast<MTL::Library*>(utilityResult.library.get())->retain();
+    auto* utilityLibrary = m_utilityLibrary;
 
-    // Pipelines
+    // State descriptors are translated to Metal 4 descriptors by the compiler.
     m_copyDepthToColorDesc = MTL::RenderPipelineDescriptor::alloc()->init();
-    if (!GetMetal4Compiler())
-    {
-        NS_STACK_SCOPED MTL::Function* vertexFullscreenFunction = utilityLibrary->newFunction(ToNSString("vertexFullscreen"));
-        NS_STACK_SCOPED MTL::Function* fragmentCopyDepthToColorFunction = utilityLibrary->newFunction(ToNSString("fragmentCopyDepthToColor"));
-        m_copyDepthToColorDesc->setVertexFunction(vertexFullscreenFunction);
-        m_copyDepthToColorDesc->setFragmentFunction(fragmentCopyDepthToColorFunction);
-    }
 
     // Void vertex pipelines
     if (m_isAppleGPU)
@@ -306,19 +277,11 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
 MTL::RenderPipelineState* MetalRenderer::CreateRenderPipeline(MTL::RenderPipelineDescriptor* descriptor,
     MTL::Library* vertexLibrary, MTL::Library* fragmentLibrary, Metal4Compiler::FunctionNames names)
 {
-    if (auto* compiler = GetMetal4Compiler())
-    {
-        auto result = compiler->CompileRenderPipelineAsync(descriptor, vertexLibrary, fragmentLibrary, nullptr, names).get();
-        if (result.pipeline)
-            return static_cast<MTL::RenderPipelineState*>(result.pipeline.get())->retain();
-        cemuLog_log(LogType::Force, "error creating Metal 4 render pipeline state: {}", result.error);
-        return nullptr;
-    }
-    NS::Error* error = nullptr;
-    auto* pipeline = m_device->newRenderPipelineState(descriptor, &error);
-    if (error)
-        cemuLog_log(LogType::Force, "error creating render pipeline state: {}", error->localizedDescription()->utf8String());
-    return pipeline;
+    auto result = GetMetal4Compiler()->CompileRenderPipelineAsync(descriptor, vertexLibrary, fragmentLibrary, nullptr, names).get();
+    if (result.pipeline)
+        return static_cast<MTL::RenderPipelineState*>(result.pipeline.get())->retain();
+    cemuLog_log(LogType::Force, "error creating Metal 4 render pipeline state: {}", result.error);
+    return nullptr;
 }
 
 MetalRenderer::~MetalRenderer()
@@ -2144,14 +2107,14 @@ bool MetalRenderer::AcquireDrawable(bool mainWindow)
     const auto acquireStart = traceAcquire ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool acquired = layer.AcquireDrawable();
     const double acquireMilliseconds = traceAcquire ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquireStart).count() : 0;
-    if (acquired && needsDrawable && m_commandQueue->IsNative())
+    if (acquired && needsDrawable)
         GetCommandBuffer()->waitForDrawable(layer.GetDrawable());
     if (traceAcquire)
     {
         const auto* commandBuffer = m_currentCommandBuffer.m_commandBuffer;
         m_performanceMonitor.RecordDrawableAcquire(commandBuffer ? commandBuffer->Ticket() : 0,
             m_currentCommandBuffer.m_commited ? 0 : m_recordedDrawcalls, static_cast<uint32>(m_encoderType),
-            mainWindow, m_commandQueue->IsNative(), acquired, acquireMilliseconds);
+            mainWindow, true, acquired, acquireMilliseconds);
     }
     return acquired;
 }

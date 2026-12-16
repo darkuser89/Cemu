@@ -4,11 +4,6 @@ MetalVoidVertexPipeline::MetalVoidVertexPipeline(class MetalRenderer* mtlRendere
 {
     // Render pipeline state
     NS_STACK_SCOPED MTL::RenderPipelineDescriptor* renderPipelineDescriptor = MTL::RenderPipelineDescriptor::alloc()->init();
-    if (!mtlRenderer->GetMetal4Compiler())
-    {
-        NS_STACK_SCOPED MTL::Function* vertexFunction = library->newFunction(ToNSString(vertexFunctionName));
-        renderPipelineDescriptor->setVertexFunction(vertexFunction);
-    }
     renderPipelineDescriptor->setRasterizationEnabled(false);
 
     m_renderPipelineState = mtlRenderer->CreateRenderPipeline(renderPipelineDescriptor, library, nullptr,

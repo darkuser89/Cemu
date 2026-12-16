@@ -22,11 +22,6 @@ MTL::RenderPipelineState* MetalOutputShaderCache::GetPipeline(RendererOutputShad
     auto* fragmentShaderMtl = static_cast<RendererShaderMtl*>(shader->GetFragmentShader());
 
     NS_STACK_SCOPED auto renderPipelineDescriptor = MTL::RenderPipelineDescriptor::alloc()->init();
-    if (!m_mtlr->GetMetal4Compiler())
-    {
-        renderPipelineDescriptor->setVertexFunction(vertexShaderMtl->GetFunction());
-        renderPipelineDescriptor->setFragmentFunction(fragmentShaderMtl->GetFunction());
-    }
     renderPipelineDescriptor->colorAttachments()->object(0)->setPixelFormat(usesSRGB ? MTL::PixelFormatBGRA8Unorm_sRGB : MTL::PixelFormatBGRA8Unorm);
 
     renderPipelineState = m_mtlr->CreateRenderPipeline(renderPipelineDescriptor,

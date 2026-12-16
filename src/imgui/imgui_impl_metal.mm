@@ -499,7 +499,6 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
 // Bilinear sampling is required by default. Set 'io.Fonts->Flags |= ImFontAtlasFlags_NoBakedLines' or 'style.AntiAliasedLinesUseTex = false' to allow point/nearest sampling.
 - (id<MTLRenderPipelineState>)renderPipelineStateForFramebufferDescriptor:(FramebufferDescriptor*)descriptor device:(id<MTLDevice>)device
 {
-    NSError* error = nil;
 
     NSString* shaderSource = @""
     "#include <metal_stdlib>\n"
@@ -537,39 +536,17 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
     "    return half4(in.color) * texColor;\n"
     "}\n";
 
-    id<MTLLibrary> library;
-#ifdef IMGUI_IMPL_METAL_CPP
-    if (self.compiler)
+    if (!self.compiler)
     {
-        auto result = self.compiler->CompileLibraryAsync(shaderSource.UTF8String, nullptr).get();
-        library = (__bridge id<MTLLibrary>)result.library.get();
-        if (!library)
-            NSLog(@"Error: failed to create Metal 4 overlay library: %s", result.error.c_str());
-    }
-    else
-#endif
-        library = [device newLibraryWithSource:shaderSource options:nil error:&error];
-    if (library == nil)
-    {
-        NSLog(@"Error: failed to create Metal library: %@", error);
+        NSLog(@"Error: Metal 4 overlay compiler is not initialized");
         return nil;
     }
-
-    id<MTLFunction> vertexFunction = nil;
-    id<MTLFunction> fragmentFunction = nil;
-    bool needsFunctionObjects = true;
-#ifdef IMGUI_IMPL_METAL_CPP
-    needsFunctionObjects = self.compiler == nullptr;
-#endif
-    if (needsFunctionObjects)
+    auto libraryResult = self.compiler->CompileLibraryAsync(shaderSource.UTF8String, nullptr).get();
+    id<MTLLibrary> library = (__bridge id<MTLLibrary>)libraryResult.library.get();
+    if (!library)
     {
-        vertexFunction = [library newFunctionWithName:@"vertex_main"];
-        fragmentFunction = [library newFunctionWithName:@"fragment_main"];
-        if (vertexFunction == nil || fragmentFunction == nil)
-        {
-            NSLog(@"Error: failed to find Metal shader functions in library: %@", error);
-            return nil;
-        }
+        NSLog(@"Error: failed to create Metal 4 overlay library: %s", libraryResult.error.c_str());
+        return nil;
     }
 
     MTLVertexDescriptor* vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
@@ -587,8 +564,6 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
     vertexDescriptor.layouts[0].stride = sizeof(ImDrawVert);
 
     MTLRenderPipelineDescriptor* pipelineDescriptor = [[MTLRenderPipelineDescriptor alloc] init];
-    pipelineDescriptor.vertexFunction = vertexFunction;
-    pipelineDescriptor.fragmentFunction = fragmentFunction;
     pipelineDescriptor.vertexDescriptor = vertexDescriptor;
     pipelineDescriptor.rasterSampleCount = self.framebufferDescriptor.sampleCount;
     pipelineDescriptor.colorAttachments[0].pixelFormat = self.framebufferDescriptor.colorPixelFormat;
@@ -602,21 +577,11 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
     pipelineDescriptor.depthAttachmentPixelFormat = self.framebufferDescriptor.depthPixelFormat;
     pipelineDescriptor.stencilAttachmentPixelFormat = self.framebufferDescriptor.stencilPixelFormat;
 
-    id<MTLRenderPipelineState> renderPipelineState;
-#ifdef IMGUI_IMPL_METAL_CPP
-    if (self.compiler)
-    {
-        auto result = self.compiler->CompileRenderPipelineAsync((__bridge void*)pipelineDescriptor,
-            (__bridge void*)library, (__bridge void*)library, nullptr, {"vertex_main", "fragment_main", nullptr}).get();
-        renderPipelineState = (__bridge id<MTLRenderPipelineState>)result.pipeline.get();
-        if (!renderPipelineState)
-            NSLog(@"Error: failed to create Metal 4 overlay pipeline: %s", result.error.c_str());
-    }
-    else
-#endif
-        renderPipelineState = [device newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
-    if (error != nil)
-        NSLog(@"Error: failed to create Metal pipeline state: %@", error);
+    auto result = self.compiler->CompileRenderPipelineAsync((__bridge void*)pipelineDescriptor,
+        (__bridge void*)library, (__bridge void*)library, nullptr, {"vertex_main", "fragment_main", nullptr}).get();
+    id<MTLRenderPipelineState> renderPipelineState = (__bridge id<MTLRenderPipelineState>)result.pipeline.get();
+    if (!renderPipelineState)
+        NSLog(@"Error: failed to create Metal 4 overlay pipeline: %s", result.error.c_str());
 
     return renderPipelineState;
 }
