@@ -439,6 +439,7 @@ struct MetalEncoder::Impl
     std::shared_ptr<MetalSubmissionState> state;
     id encoder;
     bool blit = false;
+    size_t renderWidth = 0, renderHeight = 0;
     id<MTLBuffer> uploadSource;
     id<MTLBuffer> uploadTarget;
     size_t uploadEnd = 0;
@@ -592,6 +593,21 @@ MetalEncoder* MetalSubmission::renderCommandEncoder(MTL::RenderPassDescriptor* d
 {
     auto impl = std::make_unique<MetalEncoder::Impl>(); impl->state = m_state;
     MTLRenderPassDescriptor* source = Obj(descriptor);
+    // Metal requires scissors to fit the physical pass, which may retain a
+    // smaller attachment when guest framebuffers are merged into one encoder.
+    impl->renderWidth = source.renderTargetWidth ? source.renderTargetWidth : NSUIntegerMax;
+    impl->renderHeight = source.renderTargetHeight ? source.renderTargetHeight : NSUIntegerMax;
+    auto includeAttachment = [&](MTLRenderPassAttachmentDescriptor* attachment)
+    {
+        if (id<MTLTexture> texture = attachment.texture)
+        {
+            impl->renderWidth = std::min(impl->renderWidth, std::max(size_t(1), texture.width >> attachment.level));
+            impl->renderHeight = std::min(impl->renderHeight, std::max(size_t(1), texture.height >> attachment.level));
+        }
+    };
+    for (size_t i = 0; i < 8; ++i) includeAttachment(source.colorAttachments[i]);
+    includeAttachment(source.depthAttachment);
+    includeAttachment(source.stencilAttachment);
     if (IsNative())
     {
         auto target = [MTL4RenderPassDescriptor new];
@@ -649,7 +665,14 @@ void MetalEncoder::setDepthClipMode(MTL::DepthClipMode v) { [RENDER setDepthClip
 void MetalEncoder::setDepthBias(float a,float b,float c) { [RENDER setDepthBias:a slopeScale:b clamp:c]; }
 void MetalEncoder::setBlendColor(float r,float g,float b,float a) { [RENDER setBlendColorRed:r green:g blue:b alpha:a]; }
 void MetalEncoder::setViewport(MTL::Viewport v) { [RENDER setViewport:MTLViewport{v.originX,v.originY,v.width,v.height,v.znear,v.zfar}]; }
-void MetalEncoder::setScissorRect(MTL::ScissorRect r) { [RENDER setScissorRect:MTLScissorRect{r.x,r.y,r.width,r.height}]; }
+void MetalEncoder::setScissorRect(MTL::ScissorRect r)
+{
+    r.x = std::min(r.x, m_impl->renderWidth);
+    r.y = std::min(r.y, m_impl->renderHeight);
+    r.width = std::min(r.width, m_impl->renderWidth - r.x);
+    r.height = std::min(r.height, m_impl->renderHeight - r.y);
+    [RENDER setScissorRect:MTLScissorRect{r.x,r.y,r.width,r.height}];
+}
 void MetalEncoder::setStencilReferenceValues(uint32_t f,uint32_t b) { [RENDER setStencilFrontReferenceValue:f backReferenceValue:b]; }
 void MetalEncoder::setVisibilityResultMode(MTL::VisibilityResultMode mode,size_t offset) { [RENDER setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:offset]; }
 #define STAGE(Name, Index) \

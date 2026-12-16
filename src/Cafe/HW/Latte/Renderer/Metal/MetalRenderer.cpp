@@ -646,8 +646,10 @@ void MetalRenderer::Flush(bool waitIdle)
 
 void MetalRenderer::NotifyLatteCommandProcessorIdle()
 {
-    //if (m_commitOnIdle)
-    //    CommitCommandBuffer();
+    // A guest may stop submitting draws while polling an ended occlusion query.
+    // Its result cannot become ready if we wait for the next draw-count threshold.
+    if (IsCommandBufferActive() && m_occlusionQuery.m_lastCommandBuffer == GetCurrentCommandBuffer())
+        CommitCommandBuffer();
 }
 
 bool MetalRenderer::ImguiBegin(bool mainWindow)
@@ -1548,9 +1550,7 @@ void MetalRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 
     {
         encoderState.m_scissor = m_state.m_scissor;
 
-        // TODO: clamp scissor to render target dimensions?
-        //scissor.width = ;
-        //scissor.height = ;
+        // The encoder clips this request to its physical render pass extent.
         renderCommandEncoder->setScissorRect(encoderState.m_scissor);
     }
 
