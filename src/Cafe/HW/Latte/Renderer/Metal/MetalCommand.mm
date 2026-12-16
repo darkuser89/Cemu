@@ -1,6 +1,7 @@
 #include "MetalCommand.h"
 #import <Metal/Metal.h>
 #include <algorithm>
+#include <bit>
 #include <condition_variable>
 #include <deque>
 #include <cstring>
@@ -40,6 +41,7 @@ struct MetalSubmissionState
     bool native = false;
     bool batchUploads = true;
     bool serialSubmissions = false;
+    bool reuseArgumentTables = true;
     std::shared_ptr<CompletionOrder> completionOrder;
     // Accessed only under CompletionOrder::mutex after commit.
     bool gpuFinished = false;
@@ -69,6 +71,9 @@ struct Slot
     id<MTLResidencySet> residency;
     NSMutableSet* resources = [NSMutableSet new];
     std::vector<id<MTLBuffer>> uploadPages;
+    // Tables contain CPU-side bindings; draws snapshot them into the allocator.
+    // Recycle only after the owning encoder ends, keeping active encoders distinct.
+    std::vector<id<MTL4ArgumentTable>> freeArgumentTables;
     size_t page = 0, offset = 0;
     std::atomic_bool busy{false};
     std::shared_ptr<MetalSubmissionState> completion;
@@ -190,6 +195,7 @@ struct MetalCommandQueue::Impl
     std::shared_ptr<MetalSubmissionState> last;
     bool batchUploads = true;
     bool serialSubmissions = false;
+    bool reuseArgumentTables = true;
     std::shared_ptr<CompletionOrder> completionOrder = std::make_shared<CompletionOrder>();
 };
 MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m_impl(std::make_unique<Impl>())
@@ -200,6 +206,7 @@ MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m
         // Diagnostic A/B switch; one executable retains the conservative path.
         m_impl->batchUploads = std::getenv("CEMUX_METAL_SERIAL_UPLOADS") == nullptr;
         m_impl->serialSubmissions = std::getenv("CEMUX_METAL_SERIAL_SUBMISSIONS") != nullptr;
+        m_impl->reuseArgumentTables = std::getenv("CEMUX_METAL_FRESH_ARGUMENT_TABLES") == nullptr;
         if (preferNative && [m_impl->device supportsFamily:MTLGPUFamilyMetal4])
             m_impl->native = [m_impl->device newMTL4CommandQueue];
         if (!m_impl->native) m_impl->legacy = [m_impl->device newCommandQueue];
@@ -233,6 +240,7 @@ MetalSubmission* MetalCommandQueue::NewSubmission()
         state->native = IsNative();
         state->batchUploads = m_impl->batchUploads;
         state->serialSubmissions = m_impl->serialSubmissions;
+        state->reuseArgumentTables = m_impl->reuseArgumentTables;
         state->completionOrder = m_impl->completionOrder;
         state->ticket = ++m_impl->ticket;
         if (state->native)
@@ -354,25 +362,55 @@ struct MetalEncoder::Impl
     id<MTLBuffer> uploadTarget;
     size_t uploadEnd = 0;
     id<MTL4ArgumentTable> tables[4];
+    uint32_t bufferBindings[4]{}, textureBindings[4]{}, samplerBindings[4]{};
     uint64_t bases[4][31]{};
     void Keep(id object) { if (state->native) state->slot->Keep(object); }
     id<MTL4ArgumentTable> Table(size_t stage)
     {
         if (!tables[stage])
         {
-            auto descriptor = [MTL4ArgumentTableDescriptor new];
-            descriptor.maxBufferBindCount = 31;
-            descriptor.maxTextureBindCount = 31;
-            descriptor.maxSamplerStateBindCount = 16;
-            descriptor.initializeBindings = YES;
-            NSError* error = nil;
-            tables[stage] = [state->device newArgumentTableWithDescriptor:descriptor error:&error];
-            if (!tables[stage]) throw std::runtime_error("Metal argument table creation failed");
+            auto& available = state->slot->freeArgumentTables;
+            if (state->reuseArgumentTables && !available.empty())
+            {
+                tables[stage] = std::move(available.back());
+                available.pop_back();
+            }
+            else
+            {
+                auto descriptor = [MTL4ArgumentTableDescriptor new];
+                descriptor.maxBufferBindCount = 31;
+                descriptor.maxTextureBindCount = 31;
+                descriptor.maxSamplerStateBindCount = 16;
+                descriptor.initializeBindings = YES;
+                NSError* error = nil;
+                tables[stage] = [state->device newArgumentTableWithDescriptor:descriptor error:&error];
+                if (!tables[stage]) throw std::runtime_error("Metal argument table creation failed");
+            }
             Keep(tables[stage]);
             const MTLRenderStages stages[] = {MTLRenderStageVertex, MTLRenderStageObject, MTLRenderStageMesh, MTLRenderStageFragment};
             [(id<MTL4RenderCommandEncoder>)encoder setArgumentTable:tables[stage] atStages:stages[stage]];
         }
         return tables[stage];
+    }
+    void RecycleTables()
+    {
+        if (!state->native || !state->reuseArgumentTables) return;
+        auto& available = state->slot->freeArgumentTables;
+        for (size_t stage = 0; stage < 4; ++stage)
+        {
+            auto table = tables[stage];
+            if (!table || available.size() >= 4) continue;
+            // Match initializeBindings=YES for the next encoder, including slots
+            // it never sets. Shader resources themselves remain held until GPU end.
+            for (auto mask = bufferBindings[stage]; mask; mask &= mask - 1)
+                [table setAddress:0 atIndex:std::countr_zero(mask)];
+            for (auto mask = textureBindings[stage]; mask; mask &= mask - 1)
+                [table setTexture:MTLResourceID{0} atIndex:std::countr_zero(mask)];
+            for (auto mask = samplerBindings[stage]; mask; mask &= mask - 1)
+                [table setSamplerState:MTLResourceID{0} atIndex:std::countr_zero(mask)];
+            available.push_back(table);
+            tables[stage] = nil;
+        }
     }
     void CopyBarrier()
     {
@@ -408,7 +446,11 @@ struct MetalEncoder::Impl
 MetalEncoder::MetalEncoder(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
 MetalEncoder::~MetalEncoder() = default;
 void MetalEncoder::release() { delete this; }
-void MetalEncoder::endEncoding() { [(id<MTL4CommandEncoder>)m_impl->encoder endEncoding]; }
+void MetalEncoder::endEncoding()
+{
+    [(id<MTL4CommandEncoder>)m_impl->encoder endEncoding];
+    m_impl->RecycleTables();
+}
 void MetalEncoder::setLabel(NS::String* label)
 {
     if (m_impl->state->native) [(id<MTL4CommandEncoder>)m_impl->encoder insertDebugSignpost:Obj(label)];
@@ -495,19 +537,19 @@ void MetalEncoder::setStencilReferenceValues(uint32_t f,uint32_t b) { [RENDER se
 void MetalEncoder::setVisibilityResultMode(MTL::VisibilityResultMode mode,size_t offset) { [RENDER setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:offset]; }
 #define STAGE(Name, Index) \
 void MetalEncoder::set##Name##Buffer(MTL::Buffer* b,size_t offset,size_t index) { \
- if (m_impl->state->native) { id<MTLBuffer> buffer=Obj(b);m_impl->Keep(buffer);m_impl->bases[Index][index]=buffer.gpuAddress;[m_impl->Table(Index) setAddress:buffer ? buffer.gpuAddress+offset : 0 atIndex:index]; } \
+ if (m_impl->state->native) { id<MTLBuffer> buffer=Obj(b);m_impl->Keep(buffer);m_impl->bufferBindings[Index]|=1u<<index;m_impl->bases[Index][index]=buffer.gpuAddress;[m_impl->Table(Index) setAddress:buffer ? buffer.gpuAddress+offset : 0 atIndex:index]; } \
  else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##Buffer:Obj(b) offset:offset atIndex:index]; } \
 void MetalEncoder::set##Name##BufferOffset(size_t offset,size_t index) { \
- if(m_impl->state->native) [m_impl->Table(Index) setAddress:m_impl->bases[Index][index]+offset atIndex:index]; \
+ if(m_impl->state->native) { m_impl->bufferBindings[Index]|=1u<<index;[m_impl->Table(Index) setAddress:m_impl->bases[Index][index]+offset atIndex:index]; } \
  else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##BufferOffset:offset atIndex:index]; } \
 void MetalEncoder::set##Name##Bytes(const void* data,size_t length,size_t index) { \
  if(m_impl->state->native) { auto allocation=m_impl->state->slot->Upload(m_impl->state->device,data,length);set##Name##Buffer((MTL::Buffer*)(__bridge void*)allocation.first,allocation.second,index); } \
  else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##Bytes:data length:length atIndex:index]; } \
 void MetalEncoder::set##Name##Texture(MTL::Texture* t,size_t index) { \
- if(m_impl->state->native) { id<MTLTexture> texture=Obj(t);m_impl->Keep(texture);[m_impl->Table(Index) setTexture:texture.gpuResourceID atIndex:index]; } \
+ if(m_impl->state->native) { id<MTLTexture> texture=Obj(t);m_impl->Keep(texture);m_impl->textureBindings[Index]|=1u<<index;[m_impl->Table(Index) setTexture:texture.gpuResourceID atIndex:index]; } \
  else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##Texture:Obj(t) atIndex:index]; } \
 void MetalEncoder::set##Name##SamplerState(MTL::SamplerState* s,size_t index) { \
- if(m_impl->state->native) { id<MTLSamplerState> sampler=Obj(s);m_impl->Keep(sampler);[m_impl->Table(Index) setSamplerState:sampler.gpuResourceID atIndex:index]; } \
+ if(m_impl->state->native) { id<MTLSamplerState> sampler=Obj(s);m_impl->Keep(sampler);m_impl->samplerBindings[Index]|=1u<<index;[m_impl->Table(Index) setSamplerState:sampler.gpuResourceID atIndex:index]; } \
  else [(id<MTLRenderCommandEncoder>)m_impl->encoder set##Name##SamplerState:Obj(s) atIndex:index]; }
 STAGE(Vertex,0)
 STAGE(Object,1)
