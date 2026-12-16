@@ -103,14 +103,14 @@ void WindowSystem::UpdateWindowTitles(bool isIdle, bool isLoading, double fps)
 			renderer = "[Vulkan]";
 			break;
 		case RendererAPI::Metal:
-			renderer = "[Metal]";
+			renderer = "[Metal4]";
 			break;
 		default: break;
 		}
 	}
 
 	// get GPU vendor/mode
-	const char* graphicMode = "[Generic]";
+	std::string graphicMode = "[Generic]";
 	if (LatteGPUState.glVendor == GLVENDOR_AMD)
 		graphicMode = "[AMD GPU]";
 	else if (LatteGPUState.glVendor == GLVENDOR_INTEL)
@@ -119,6 +119,8 @@ void WindowSystem::UpdateWindowTitles(bool isIdle, bool isLoading, double fps)
 		graphicMode = "[NVIDIA GPU]";
 	else if (LatteGPUState.glVendor == GLVENDOR_APPLE)
 		graphicMode = "[Apple GPU]";
+	if (g_renderer && g_renderer->GetType() == RendererAPI::Metal && !g_renderer->GetDeviceName().empty())
+		graphicMode = fmt::format("[{}]", g_renderer->GetDeviceName());
 
 	const uint64 titleId = CafeSystem::GetForegroundTitleId();
 	windowText.append(fmt::format(" - FPS: {:.2f} {} {} [TitleId: {:08x}-{:08x}]", (double)fps, renderer, graphicMode, (uint32)(titleId >> 32), (uint32)(titleId & 0xFFFFFFFF)));
