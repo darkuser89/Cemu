@@ -68,14 +68,15 @@ class MetalSynchronizedRingAllocator
 public:
 	MetalSynchronizedRingAllocator(class MetalRenderer* mtlRenderer, MTL::ResourceOptions options, uint32 minimumBufferAllocSize) : m_mtlr(mtlRenderer), m_options(GetResourceOptions(options)), m_minimumBufferAllocSize(minimumBufferAllocSize) {};
 	MetalSynchronizedRingAllocator(const MetalSynchronizedRingAllocator&) = delete; // disallow copy
+    ~MetalSynchronizedRingAllocator();
 
 	struct BufferSyncPoint_t
 	{
 		// todo - modularize sync point
-		MTL::CommandBuffer* commandBuffer;
+		MetalSubmission* commandBuffer;
 		uint32 offset;
 
-		BufferSyncPoint_t(MTL::CommandBuffer* _commandBuffer, uint32 _offset) : commandBuffer(_commandBuffer), offset(_offset) {};
+		BufferSyncPoint_t(MetalSubmission* _commandBuffer, uint32 _offset) : commandBuffer(_commandBuffer), offset(_offset) {};
 	};
 
 	struct AllocatorBuffer_t
@@ -85,7 +86,7 @@ public:
 		uint32 size;
 		uint32 writeIndex;
 		std::queue<BufferSyncPoint_t> queue_syncPoints;
-		MTL::CommandBuffer* lastSyncpointCommandBuffer{ nullptr };
+		MetalSubmission* lastSyncpointCommandBuffer{ nullptr };
 		uint32 index;
 		uint32 cleanupCounter{ 0 }; // increased by one every time CleanupBuffer() is called if there is no sync point. If it reaches 300 then the buffer is released
 	};
@@ -101,7 +102,7 @@ public:
 
 	AllocatorReservation_t AllocateBufferMemory(uint32 size, uint32 alignment);
 	void FlushReservation(AllocatorReservation_t& uploadReservation);
-	void CleanupBuffer(MTL::CommandBuffer* latestFinishedCommandBuffer);
+	void CleanupBuffer(MetalSubmission* latestFinishedCommandBuffer);
 	MTL::Buffer* GetBufferByIndex(uint32 index) const;
 
     bool RequiresFlush() const
@@ -149,7 +150,7 @@ class MetalSynchronizedHeapAllocator
 	void FreeReservation(AllocatorReservation* uploadReservation);
 	void FlushReservation(AllocatorReservation* uploadReservation);
 
-	void CleanupBuffer(MTL::CommandBuffer* latestFinishedCommandBuffer);
+	void CleanupBuffer(MetalSubmission* latestFinishedCommandBuffer);
 
 	void GetStats(uint32& numBuffers, size_t& totalBufferSize, size_t& freeBufferSize) const;
   private:
@@ -159,5 +160,5 @@ class MetalSynchronizedHeapAllocator
 	std::vector<TrackedAllocation> m_activeAllocations;
 	MemoryPool<AllocatorReservation> m_poolAllocatorReservation{32};
 	// release queue
-	std::unordered_map<MTL::CommandBuffer*, std::vector<CHAddr>> m_releaseQueue;
+	std::unordered_map<MetalSubmission*, std::vector<CHAddr>> m_releaseQueue;
 };

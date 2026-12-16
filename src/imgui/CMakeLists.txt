@@ -24,6 +24,10 @@ if (ENABLE_METAL)
     )
 
     target_compile_definitions(imguiImpl PRIVATE IMGUI_IMPL_METAL_CPP)
+    # The Metal backend uses strong Objective-C properties and receives owning
+    # asynchronous compiler results. Its C++ PCH is built without ARC.
+    set_source_files_properties(imgui_impl_metal.mm PROPERTIES
+        SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-fobjc-arc")
 endif ()
 
 set_property(TARGET imguiImpl PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

@@ -9,12 +9,7 @@ MetalVoidVertexPipeline::MetalVoidVertexPipeline(class MetalRenderer* mtlRendere
     renderPipelineDescriptor->setVertexFunction(vertexFunction);
     renderPipelineDescriptor->setRasterizationEnabled(false);
 
-    NS::Error* error = nullptr;
-    m_renderPipelineState = mtlRenderer->GetDevice()->newRenderPipelineState(renderPipelineDescriptor, &error);
-    if (error)
-    {
-        cemuLog_log(LogType::Force, "error creating hybrid render pipeline state: {}", error->localizedDescription()->utf8String());
-    }
+    m_renderPipelineState = mtlRenderer->CreateRenderPipeline(renderPipelineDescriptor, library, nullptr);
 }
 
 MetalVoidVertexPipeline::~MetalVoidVertexPipeline()

@@ -17,61 +17,38 @@
 
 #include <openssl/sha.h>
 
-static bool g_compilePipelineThreadInit{false};
-static std::mutex g_compilePipelineMutex;
-static std::condition_variable g_compilePipelineCondVar;
-static std::queue<MetalPipelineCompiler*> g_compilePipelineRequests;
+// Version 1 omitted the physical stencil attachment from both disk data and keys.
+static constexpr uint32 METAL_PIPELINE_CACHE_VERSION = 2;
 
-static void compileThreadFunc(sint32 threadIndex)
+void MetalPipelineCache::QueuePipeline(MetalPipelineCompiler* compiler)
 {
-	SetThreadName("compilePl");
-
-	// one thread runs at normal priority while the others run at lower priority
-	if (threadIndex != 0)
-		; // TODO: set thread priority
-
-	while (true)
-	{
-		std::unique_lock lock(g_compilePipelineMutex);
-		while (g_compilePipelineRequests.empty())
-			g_compilePipelineCondVar.wait(lock);
-
-		MetalPipelineCompiler* request = g_compilePipelineRequests.front();
-
-		g_compilePipelineRequests.pop();
-
-		lock.unlock();
-
-		request->Compile(true, false, true);
-		delete request;
-	}
+    if (m_runtimeCompilationThreads.empty())
+    {
+        const uint32 coreCount = GetPhysicalCoreCount();
+        const uint32 threadCount = coreCount <= 2 ? 1 : std::min(coreCount - 1, 8u);
+        for (uint32 i = 0; i < threadCount; ++i)
+            m_runtimeCompilationThreads.emplace_back([this] {
+                SetThreadName("compilePl");
+                while (auto* request = m_runtimeCompilationQueue.pop())
+                {
+                    NS_STACK_SCOPED auto pool = NS::AutoreleasePool::alloc()->init();
+                    request->Compile(true, false, true);
+                    delete request;
+                }
+            });
+    }
+    m_runtimeCompilationQueue.push(compiler);
 }
 
-static void initCompileThread()
+void MetalPipelineCache::StopCompilation()
 {
-	uint32 numCompileThreads;
-
-	uint32 cpuCoreCount = GetPhysicalCoreCount();
-	if (cpuCoreCount <= 2)
-		numCompileThreads = 1;
-	else
-		numCompileThreads = 2 + (cpuCoreCount - 3); // 2 plus one additionally for every extra core above 3
-
-	numCompileThreads = std::min(numCompileThreads, 8u); // cap at 8
-
-	for (uint32 i = 0; i < numCompileThreads; i++)
-	{
-		std::thread compileThread(compileThreadFunc, i);
-		compileThread.detach();
-	}
-}
-
-static void queuePipeline(MetalPipelineCompiler* v)
-{
-	std::unique_lock lock(g_compilePipelineMutex);
-	g_compilePipelineRequests.push(std::move(v));
-	lock.unlock();
-	g_compilePipelineCondVar.notify_one();
+    EndLoading();
+    // FIFO sentinels drain all work before shader and renderer destruction.
+    for (size_t i = 0; i < m_runtimeCompilationThreads.size(); ++i)
+        m_runtimeCompilationQueue.push(nullptr);
+    for (auto& thread : m_runtimeCompilationThreads)
+        thread.join();
+    m_runtimeCompilationThreads.clear();
 }
 
 // make a guess if a pipeline is not essential
@@ -105,11 +82,10 @@ MetalPipelineCache::MetalPipelineCache(class MetalRenderer* metalRenderer) : m_m
 
 MetalPipelineCache::~MetalPipelineCache()
 {
+    Close();
     for (auto& [key, pipelineObj] : m_pipelineCache)
-    {
-        pipelineObj->m_pipeline->release();
         delete pipelineObj;
-    }
+    g_mtlPipelineCache = nullptr;
 }
 
 PipelineObject* MetalPipelineCache::GetRenderPipelineState(const LatteFetchShader* fetchShader, const LatteDecompilerShader* vertexShader, const LatteDecompilerShader* geometryShader, const LatteDecompilerShader* pixelShader, const MetalAttachmentsInfo& lastUsedAttachmentsInfo, const MetalAttachmentsInfo& activeAttachmentsInfo, Vector2i extend, uint32 indexCount, const LatteContextRegister& lcr)
@@ -130,13 +106,7 @@ PipelineObject* MetalPipelineCache::GetRenderPipelineState(const LatteFetchShade
 
 	if (allowAsyncCompile)
 	{
-	    if (!g_compilePipelineThreadInit)
-		{
-			initCompileThread();
-			g_compilePipelineThreadInit = true;
-		}
-
-		queuePipeline(compiler);
+        QueuePipeline(compiler);
 	}
 	else
 	{
@@ -175,6 +145,8 @@ uint64 MetalPipelineCache::CalculatePipelineHash(const LatteFetchShader* fetchSh
 	{
 		stateHash += GetMtlPixelFormat(lastUsedAttachmentsInfo.depthFormat, true);
 		stateHash = std::rotl<uint64>(stateHash, 7);
+        stateHash += lastUsedAttachmentsInfo.hasStencil ? 0x57EAC17u : 0;
+        stateHash = std::rotl<uint64>(stateHash, 7);
 
 		if (activeAttachmentsInfo.depthFormat == Latte::E_GX2SURFFMT::INVALID_FORMAT)
 		{
@@ -286,13 +258,12 @@ uint32 MetalPipelineCache::BeginLoading(uint64 cacheTitleId)
 
 	for (uint32 i = 0; i < m_numCompilationThreads; i++)
 	{
-		std::thread compileThread(&MetalPipelineCache::CompilerThread, this);
-		compileThread.detach();
+        m_cacheCompilationThreads.emplace_back(&MetalPipelineCache::CompilerThread, this);
 	}
 
 	// open cache file or create it
 	cemu_assert_debug(s_cache == nullptr);
-	s_cache = FileCache::Open(pathCacheFile, true, LatteShaderCache_getPipelineCacheExtraVersion(cacheTitleId));
+	s_cache = FileCache::Open(pathCacheFile, true, LatteShaderCache_getPipelineCacheExtraVersion(cacheTitleId) ^ METAL_PIPELINE_CACHE_VERSION);
 	if (!s_cache)
 	{
 		cemuLog_log(LogType::Force, "Failed to open or create Metal pipeline cache file: {}", _pathToUtf8(pathCacheFile));
@@ -310,6 +281,8 @@ bool MetalPipelineCache::UpdateLoading(uint32& pipelinesLoadedTotal, uint32& pip
 {
 	pipelinesLoadedTotal = g_mtlCacheState.pipelinesLoaded;
 	pipelinesMissingShaders = 0;
+    if (!s_cache)
+        return false;
 	while (g_mtlCacheState.pipelineLoadIndex <= g_mtlCacheState.pipelineMaxFileIndex)
 	{
 		if (m_compilationQueue.size() >= 50)
@@ -347,11 +320,21 @@ void MetalPipelineCache::EndLoading()
 	{
 		m_compilationQueue.push({}); // push empty workload for every thread. Threads then will shutdown after checking for m_numCompilationThreads == 0
 	}
+    for (auto& thread : m_cacheCompilationThreads)
+        thread.join();
+    m_cacheCompilationThreads.clear();
+    m_compilationQueue.clear();
 	// keep cache file open for writing of new pipelines
 }
 
 void MetalPipelineCache::Close()
 {
+    StopCompilation();
+    if (m_pipelineCacheStoreThread.joinable())
+    {
+        m_pipelineCachingQueue.push(nullptr);
+        m_pipelineCacheStoreThread.join();
+    }
     if(s_cache)
     {
         delete s_cache;
@@ -386,24 +369,13 @@ struct CachedPipeline
 
 void MetalPipelineCache::LoadPipelineFromCache(std::span<uint8> fileData)
 {
-	static FSpinlock s_spinlockSharedInternal;
-
 	// deserialize file
-	LatteContextRegister* lcr = new LatteContextRegister();
-	s_spinlockSharedInternal.lock();
-	CachedPipeline* cachedPipeline = new CachedPipeline();
-	s_spinlockSharedInternal.unlock();
+	auto lcr = std::make_unique<LatteContextRegister>();
+	auto cachedPipeline = std::make_unique<CachedPipeline>();
 
 	MemStreamReader streamReader(fileData.data(), fileData.size());
 	if (!DeserializePipeline(streamReader, *cachedPipeline))
-	{
-		// failed to deserialize
-		s_spinlockSharedInternal.lock();
-		delete lcr;
-		delete cachedPipeline;
-		s_spinlockSharedInternal.unlock();
 		return;
-	}
 	// restored register view from compacted state
 	Latte::LoadGPURegisterState(*lcr, cachedPipeline->gpuState);
 
@@ -441,7 +413,7 @@ void MetalPipelineCache::LoadPipelineFromCache(std::span<uint8> fileData)
 		}
 	}
 
-	if (!pixelShader)
+	if (!vertexShader || !pixelShader)
 	{
 		cemu_assert_debug(false);
 		return;
@@ -449,38 +421,29 @@ void MetalPipelineCache::LoadPipelineFromCache(std::span<uint8> fileData)
 
 	MetalAttachmentsInfo attachmentsInfo(*lcr, pixelShader);
 
-	PipelineObject* pipelineObject = new PipelineObject();
+	auto pipelineObject = std::make_unique<PipelineObject>();
 
 	// compile
 	{
 		MetalPipelineCompiler pp(m_mtlr, *pipelineObject);
 		pp.InitFromState(vertexShader->compatibleFetchShader, vertexShader, geometryShader, pixelShader, cachedPipeline->lastUsedAttachmentsInfo, attachmentsInfo, *lcr);
-		pp.Compile(true, true, false);
+		if (!pp.Compile(true, true, false))
+            return; // A failed disk entry must not hide a later runtime request.
 		// destroy pp early
 	}
 
 	// Cache the pipeline
    	uint64 pipelineStateHash = CalculatePipelineHash(vertexShader->compatibleFetchShader, vertexShader, geometryShader, pixelShader, cachedPipeline->lastUsedAttachmentsInfo, attachmentsInfo, *lcr);
-   	m_pipelineCacheLock.lock();
-   	m_pipelineCache[pipelineStateHash] = pipelineObject;
-   	m_pipelineCacheLock.unlock();
-
-	// clean up
-	s_spinlockSharedInternal.lock();
-	delete lcr;
-	delete cachedPipeline;
-	s_spinlockSharedInternal.unlock();
+    std::lock_guard lock(m_pipelineCacheLock);
+    if (m_pipelineCache.try_emplace(pipelineStateHash, pipelineObject.get()).second)
+        pipelineObject.release();
+    // Duplicate cache entries release their pipeline instead of overwriting one.
 }
-
-ConcurrentQueue<CachedPipeline*> g_mtlPipelineCachingQueue;
 
 void MetalPipelineCache::AddCurrentStateToCache(uint64 pipelineStateHash, const MetalAttachmentsInfo& lastUsedAttachmentsInfo)
 {
-	if (!m_pipelineCacheStoreThread)
-	{
-		m_pipelineCacheStoreThread = new std::thread(&MetalPipelineCache::WorkerThread, this);
-		m_pipelineCacheStoreThread->detach();
-	}
+    if (!m_pipelineCacheStoreThread.joinable())
+        m_pipelineCacheStoreThread = std::thread(&MetalPipelineCache::WorkerThread, this);
 	// fill job structure with cached GPU state
 	// for each cached pipeline we store:
 	// - Active shaders (referenced by hash)
@@ -498,12 +461,12 @@ void MetalPipelineCache::AddCurrentStateToCache(uint64 pipelineStateHash, const 
 	job->lastUsedAttachmentsInfo = lastUsedAttachmentsInfo;
 	Latte::StoreGPURegisterState(LatteGPUState.contextNew, job->gpuState);
 	// queue job
-	g_mtlPipelineCachingQueue.push(job);
+	m_pipelineCachingQueue.push(job);
 }
 
 bool MetalPipelineCache::SerializePipeline(MemStreamWriter& memWriter, CachedPipeline& cachedPipeline)
 {
-	memWriter.writeBE<uint8>(0x01); // version
+	memWriter.writeBE<uint8>(METAL_PIPELINE_CACHE_VERSION);
 	uint8 presentMask = 0;
 	if (cachedPipeline.vsHash.isPresent)
 		presentMask |= 1;
@@ -531,6 +494,7 @@ bool MetalPipelineCache::SerializePipeline(MemStreamWriter& memWriter, CachedPip
 	for (uint8 i = 0; i < LATTE_NUM_COLOR_TARGET; i++)
 	    memWriter.writeBE<uint16>((uint16)cachedPipeline.lastUsedAttachmentsInfo.colorFormats[i]);
 	memWriter.writeBE<uint16>((uint16)cachedPipeline.lastUsedAttachmentsInfo.depthFormat);
+    memWriter.writeBE<uint8>(cachedPipeline.lastUsedAttachmentsInfo.hasStencil ? 1 : 0);
 
 	Latte::SerializeRegisterState(cachedPipeline.gpuState, memWriter);
 
@@ -540,7 +504,7 @@ bool MetalPipelineCache::SerializePipeline(MemStreamWriter& memWriter, CachedPip
 bool MetalPipelineCache::DeserializePipeline(MemStreamReader& memReader, CachedPipeline& cachedPipeline)
 {
 	// version
-	if (memReader.readBE<uint8>() != 1)
+	if (memReader.readBE<uint8>() != METAL_PIPELINE_CACHE_VERSION)
 	{
 		cemuLog_log(LogType::Force, "Cached Metal pipeline corrupted or has unknown version");
 		return false;
@@ -569,6 +533,7 @@ bool MetalPipelineCache::DeserializePipeline(MemStreamReader& memReader, CachedP
 	for (uint8 i = 0; i < LATTE_NUM_COLOR_TARGET; i++)
 	    cachedPipeline.lastUsedAttachmentsInfo.colorFormats[i] = (Latte::E_GX2SURFFMT)memReader.readBE<uint16>();
 	cachedPipeline.lastUsedAttachmentsInfo.depthFormat = (Latte::E_GX2SURFFMT)memReader.readBE<uint16>();
+    cachedPipeline.lastUsedAttachmentsInfo.hasStencil = memReader.readBE<uint8>() != 0;
 
 	// deserialize GPU state
 	if (!Latte::DeserializeRegisterState(cachedPipeline.gpuState, memReader))
@@ -588,6 +553,7 @@ int MetalPipelineCache::CompilerThread()
 		std::vector<uint8> pipelineData = m_compilationQueue.pop();
 		if(pipelineData.empty())
 			continue;
+        NS_STACK_SCOPED auto pool = NS::AutoreleasePool::alloc()->init();
 		LoadPipelineFromCache(pipelineData);
 		++g_mtlCacheState.pipelinesLoaded;
 	}
@@ -600,7 +566,9 @@ void MetalPipelineCache::WorkerThread()
 	while (true)
 	{
 		CachedPipeline* job;
-		g_mtlPipelineCachingQueue.pop(job);
+		m_pipelineCachingQueue.pop(job);
+        if (!job)
+            return;
 		if (!s_cache)
 		{
 			delete job;

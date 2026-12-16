@@ -36,6 +36,8 @@ public:
 	    return m_function;
 	}
 
+    MTL::Library* GetLibrary() const { return m_library; }
+
 	void PreponeCompilation(bool isRenderThread) override;
 	bool IsCompiled() override;
 	bool WaitForCompiled() override;
@@ -44,6 +46,7 @@ private:
     class MetalRenderer* m_mtlr;
 
 	MTL::Function* m_function = nullptr;
+    MTL::Library* m_library = nullptr;
 
 	StateSemaphore<COMPILATION_STATE> m_compilationState{ COMPILATION_STATE::NONE };
 

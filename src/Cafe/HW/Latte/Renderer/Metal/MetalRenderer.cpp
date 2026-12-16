@@ -22,12 +22,12 @@
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteConst.h"
 #include "config/CemuConfig.h"
+#include "config/ActiveSettings.h"
+#include <cstdlib>
 
 #define IMGUI_IMPL_METAL_CPP
 #include "imgui/imgui_extension.h"
 #include "imgui/imgui_impl_metal.h"
-
-#define EVENT_VALUE_WRAP 4096
 
 extern bool hasValidFramebufferAttached;
 
@@ -177,11 +177,27 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
 
     CheckForPixelFormatSupport(m_pixelFormatSupport);
 
-    // Command queue
-    m_commandQueue = m_device->newCommandQueue();
+    // Keep the original compiler available for controlled comparisons and fallback.
+    const char* legacyMetal = std::getenv("CEMUX_METAL_LEGACY");
+    if (!legacyMetal || std::string_view(legacyMetal) != "1")
+    {
+        Metal4Compiler::CacheOptions archiveOptions;
+        archiveOptions.directory = ActiveSettings::GetCachePath("shaderCache/driver/metal4").string();
+        archiveOptions.namespaceKey = fmt::format("{:016x}-{:016x}", CafeSystem::GetForegroundTitleId(), m_device->registryID());
+        auto compiler = std::make_unique<Metal4Compiler>(m_device, archiveOptions);
+        if (compiler->IsAvailable())
+        {
+            m_metal4Compiler = std::move(compiler);
+            cemuLog_log(LogType::Force, "Metal: using Metal 4 shader library compiler");
+        }
+        else if (!compiler->GetError().empty())
+            cemuLog_log(LogType::Force, "Metal: using reference compiler: {}", compiler->GetError());
+    }
 
-    // Synchronization resources
-    m_event = m_device->newEvent();
+    // Command queue
+    m_commandQueue = new MetalCommandQueue(m_device, m_metal4Compiler != nullptr);
+    cemuLog_log(LogType::Force, "Metal command queue: {}", m_commandQueue->IsNative() ? "Metal 4" : "reference");
+
 
     // Resources
     NS_STACK_SCOPED MTL::SamplerDescriptor* samplerDescriptor = MTL::SamplerDescriptor::alloc()->init();
@@ -248,7 +264,18 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
 
     // Create the library
     NS::Error* error = nullptr;
-	NS_STACK_SCOPED MTL::Library* utilityLibrary = m_device->newLibrary(ToNSString(utilityShaderSource), nullptr, &error);
+    MTL::Library* compiledUtilityLibrary = nullptr;
+    if (auto* compiler = GetMetal4Compiler())
+    {
+        auto result = compiler->CompileLibraryAsync(utilityShaderSource, nullptr).get();
+        if (!result.library)
+            throw std::runtime_error("Unable to create Metal 4 utility library: " + result.error);
+        compiledUtilityLibrary = static_cast<MTL::Library*>(result.library.get())->retain();
+        m_utilityLibrary = compiledUtilityLibrary->retain();
+    }
+    else
+        compiledUtilityLibrary = m_device->newLibrary(ToNSString(utilityShaderSource), nullptr, &error);
+    NS_STACK_SCOPED MTL::Library* utilityLibrary = compiledUtilityLibrary;
 	if (error)
     {
         cemuLog_log(LogType::Force, "failed to create utility library (error: {})", error->localizedDescription()->utf8String());
@@ -271,14 +298,43 @@ MetalRenderer::MetalRenderer() : Renderer(RendererAPI::Metal)
     m_captureFrame = false;
 }
 
+MTL::RenderPipelineState* MetalRenderer::CreateRenderPipeline(MTL::RenderPipelineDescriptor* descriptor,
+    MTL::Library* vertexLibrary, MTL::Library* fragmentLibrary)
+{
+    if (auto* compiler = GetMetal4Compiler())
+    {
+        auto result = compiler->CompileRenderPipelineAsync(descriptor, vertexLibrary, fragmentLibrary).get();
+        if (result.pipeline)
+            return static_cast<MTL::RenderPipelineState*>(result.pipeline.get())->retain();
+        cemuLog_log(LogType::Force, "error creating Metal 4 render pipeline state: {}", result.error);
+        return nullptr;
+    }
+    NS::Error* error = nullptr;
+    auto* pipeline = m_device->newRenderPipelineState(descriptor, &error);
+    if (error)
+        cemuLog_log(LogType::Force, "error creating render pipeline state: {}", error->localizedDescription()->utf8String());
+    return pipeline;
+}
+
 MetalRenderer::~MetalRenderer()
 {
+    CommitCommandBuffer();
+    if (!m_executingCommandBuffers.empty())
+        m_executingCommandBuffers.back()->waitUntilCompleted();
+    ProcessFinishedCommandBuffers();
+    if (m_currentCommandBuffer.m_commandBuffer)
+    {
+        m_currentCommandBuffer.m_commandBuffer->release();
+        m_currentCommandBuffer.m_commandBuffer = nullptr;
+    }
     if (m_isAppleGPU)
         delete m_copyBufferToBufferPipeline;
     //delete m_copyTextureToTexturePipeline;
     //delete m_restrideBufferPipeline;
 
     m_copyDepthToColorDesc->release();
+    if (m_utilityLibrary)
+        m_utilityLibrary->release();
     for (const auto [pixelFormat, pipeline] : m_copyDepthToColorPipelines)
         pipeline->release();
 
@@ -301,10 +357,14 @@ MetalRenderer::~MetalRenderer()
         m_xfbRingBuffer->release();
 
     m_occlusionQuery.m_resultBuffer->release();
+    if (m_occlusionQuery.m_lastCommandBuffer)
+    {
+        m_occlusionQuery.m_lastCommandBuffer->release();
+        m_occlusionQuery.m_lastCommandBuffer = nullptr;
+    }
 
-    m_event->release();
-
-    m_commandQueue->release();
+    delete m_commandQueue;
+    m_metal4Compiler.reset();
     m_device->release();
 }
 
@@ -333,9 +393,21 @@ void MetalRenderer::Initialize()
 
 void MetalRenderer::Shutdown()
 {
-    // TODO: should shutdown both layers
-    ImGui_ImplMetal_Shutdown();
+    m_pipelineCache->StopCompilation();
+    if (m_metal4Compiler)
+    {
+        m_metal4Compiler->FlushCache();
+        const auto statistics = m_metal4Compiler->GetCacheStatistics();
+        cemuLog_log(LogType::Force, "Metal 4 archive cache: loaded {}, written {}, lookups {}, hits {}, disk bytes {}, failures {}{}",
+            statistics.archivesLoaded, statistics.archivesWritten, statistics.requestsWithArchives, statistics.archiveHits,
+            statistics.diskBytes, statistics.failures, statistics.lastError.empty() ? "" : ": " + statistics.lastError);
+    }
     CommitCommandBuffer();
+    // Resources, staging reservations and completion callbacks must outlive GPU work.
+    if (!m_executingCommandBuffers.empty())
+        m_executingCommandBuffers.back()->waitUntilCompleted();
+    ProcessFinishedCommandBuffers();
+    ImGui_ImplMetal_Shutdown();
     Renderer::Shutdown();
     RendererShaderMtl::Shutdown();
 }
@@ -380,6 +452,12 @@ void MetalRenderer::SwapBuffers(bool swapTV, bool swapDRC)
     CommitCommandBuffer();
 
     // Debug
+    if (m_performanceMonitor.IsTracing())
+    {
+        m_performanceMonitor.RecordFrame(m_device->currentAllocatedSize(), m_executingCommandBuffers.size(), m_eventValue);
+        if (m_metal4Compiler && m_performanceMonitor.ShouldRecordArchiveStatistics())
+            m_performanceMonitor.RecordArchiveStatistics(m_metal4Compiler->GetCacheStatistics());
+    }
     m_performanceMonitor.ResetPerFrameData();
 
     // GPU capture
@@ -606,7 +684,7 @@ void MetalRenderer::ImguiEnd()
     }
 
     ImGui::Render();
-	ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), GetCurrentCommandBuffer(), (MTL::RenderCommandEncoder*)m_commandEncoder);
+	ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), GetCurrentCommandBuffer(), (MetalEncoder*)m_commandEncoder);
 	//ImGui::EndFrame();
 
 	EndEncoding();
@@ -1227,22 +1305,29 @@ void MetalRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 
 
     // Render pipeline state
     PipelineObject* pipelineObj = m_pipelineCache->GetRenderPipelineState(fetchShader, vertexShader, geometryShader, pixelShader, m_state.m_lastUsedFBO.m_attachmentsInfo, m_state.m_activeFBO.m_attachmentsInfo, m_state.m_activeFBO.m_fbo->m_size, count, LatteGPUState.contextNew);
-    if (!pipelineObj->m_pipeline)
+    auto* pipeline = pipelineObj->m_pipeline.load(std::memory_order_acquire);
+    if (!pipeline)
         return;
 
-    if (pipelineObj->m_pipeline != encoderState.m_renderPipelineState)
+    if (pipeline != encoderState.m_renderPipelineState)
    	{
-        renderCommandEncoder->setRenderPipelineState(pipelineObj->m_pipeline);
-  		encoderState.m_renderPipelineState = pipelineObj->m_pipeline;
+        renderCommandEncoder->setRenderPipelineState(pipeline);
+        encoderState.m_renderPipelineState = pipeline;
    	}
 
 	// Depth stencil state
 
-	// Disable depth write when there is no depth attachment
+	// Attachment tests are inactive when the guest FBO has no matching plane.
+	// A reused physical render pass may still carry an earlier attachment.
 	auto& depthControl = LatteGPUState.contextNew.DB_DEPTH_CONTROL;
-	bool depthWriteEnable = depthControl.get_Z_WRITE_ENABLE();
+	const auto originalDepthControl = depthControl;
 	if (!m_state.m_activeFBO.m_fbo->depthBuffer.texture)
+	{
+	    depthControl.set_Z_ENABLE(false);
 	    depthControl.set_Z_WRITE_ENABLE(false);
+	}
+    if (!m_state.m_activeFBO.m_fbo->GetRenderPassDescriptor()->stencilAttachment()->texture())
+        depthControl.set_STENCIL_ENABLE(false);
 
 	MTL::DepthStencilState* depthStencilState = m_depthStencilCache->GetDepthStencilState(LatteGPUState.contextNew);
 	if (depthStencilState != encoderState.m_depthStencilState)
@@ -1251,8 +1336,7 @@ void MetalRenderer::draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 
 		encoderState.m_depthStencilState = depthStencilState;
 	}
 
-	// Restore the original depth write state
-	depthControl.set_Z_WRITE_ENABLE(depthWriteEnable);
+	depthControl = originalDepthControl;
 
 	// Stencil reference
 	bool stencilEnable = LatteGPUState.contextNew.DB_DEPTH_CONTROL.get_STENCIL_ENABLE();
@@ -1499,6 +1583,7 @@ void MetalRenderer::draw_endSequence()
 		LatteRenderTarget_trackUpdates();
 	bool hasReadback = LatteTextureReadback_Update();
 	m_recordedDrawcalls++;
+    ++m_performanceMonitor.m_draws;
 	// The number of draw calls needs to twice as big, since we are interrupting the render pass
 	// TODO: ucomment?
 	if (m_recordedDrawcalls >= m_commitTreshold * 2/* || hasReadback*/)
@@ -1576,12 +1661,7 @@ void MetalRenderer::draw_handleSpecialState5()
 	{
 	    m_copyDepthToColorDesc->colorAttachments()->object(0)->setPixelFormat(colorPixelFormat);
 
-        NS::Error* error = nullptr;
-        pipeline = m_device->newRenderPipelineState(m_copyDepthToColorDesc, &error);
-        if (error)
-        {
-            cemuLog_log(LogType::Force, "failed to create copy depth to color pipeline (error: {})", error->localizedDescription()->utf8String());
-        }
+        pipeline = CreateRenderPipeline(m_copyDepthToColorDesc, m_utilityLibrary, m_utilityLibrary);
 	}
 
 	// Sadly, we need to end encoding to ensure that the depth data is up-to-date
@@ -1631,14 +1711,18 @@ void MetalRenderer::occlusionQuery_destroy(LatteQueryObject* queryObj) {
 
 void MetalRenderer::occlusionQuery_flush() {
     if (m_occlusionQuery.m_lastCommandBuffer)
+    {
+        if (IsCommandBufferActive() && GetCurrentCommandBuffer() == m_occlusionQuery.m_lastCommandBuffer)
+            CommitCommandBuffer();
         m_occlusionQuery.m_lastCommandBuffer->waitUntilCompleted();
+    }
 }
 
 void MetalRenderer::occlusionQuery_updateState() {
     ProcessFinishedCommandBuffers();
 }
 
-void MetalRenderer::SetBuffer(MTL::RenderCommandEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Buffer* buffer, size_t offset, uint32 index)
+void MetalRenderer::SetBuffer(MetalEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Buffer* buffer, size_t offset, uint32 index)
 {
     auto& boundBuffer = m_state.m_encoderState.m_buffers[shaderType][index];
     if (buffer == boundBuffer.m_buffer && offset == boundBuffer.m_offset)
@@ -1687,7 +1771,7 @@ void MetalRenderer::SetBuffer(MTL::RenderCommandEncoder* renderCommandEncoder, M
     }
 }
 
-void MetalRenderer::SetTexture(MTL::RenderCommandEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Texture* texture, uint32 index)
+void MetalRenderer::SetTexture(MetalEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Texture* texture, uint32 index)
 {
     auto& boundTexture = m_state.m_encoderState.m_textures[shaderType][index];
     if (texture == boundTexture)
@@ -1712,7 +1796,7 @@ void MetalRenderer::SetTexture(MTL::RenderCommandEncoder* renderCommandEncoder, 
     }
 }
 
-void MetalRenderer::SetSamplerState(MTL::RenderCommandEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::SamplerState* samplerState, uint32 index)
+void MetalRenderer::SetSamplerState(MetalEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::SamplerState* samplerState, uint32 index)
 {
     auto& boundSamplerState = m_state.m_encoderState.m_samplers[shaderType][index];
     if (samplerState == boundSamplerState)
@@ -1737,7 +1821,7 @@ void MetalRenderer::SetSamplerState(MTL::RenderCommandEncoder* renderCommandEnco
     }
 }
 
-MTL::CommandBuffer* MetalRenderer::GetCommandBuffer()
+MetalSubmission* MetalRenderer::GetCommandBuffer()
 {
     bool needsNewCommandBuffer = (!m_currentCommandBuffer.m_commandBuffer || m_currentCommandBuffer.m_commited);
     if (needsNewCommandBuffer)
@@ -1746,13 +1830,15 @@ MTL::CommandBuffer* MetalRenderer::GetCommandBuffer()
         //m_commandQueue->insertDebugCaptureBoundary();
 
         auto pool = NS::AutoreleasePool::alloc()->init();
-	    MTL::CommandBuffer* mtlCommandBuffer = m_commandQueue->commandBuffer()->retain();
+	    MetalSubmission* mtlCommandBuffer = m_commandQueue->NewSubmission();
 		pool->release();
+
+        if (m_currentCommandBuffer.m_commandBuffer)
+            m_currentCommandBuffer.m_commandBuffer->release();
 		m_currentCommandBuffer = {mtlCommandBuffer};
 
 		// Wait for the previous command buffer
-		if (m_eventValue != -1)
-		    mtlCommandBuffer->encodeWait(m_event, m_eventValue);
+
 
 		m_recordedDrawcalls = 0;
 		m_commitTreshold = m_defaultCommitTreshlod;
@@ -1768,14 +1854,14 @@ MTL::CommandBuffer* MetalRenderer::GetCommandBuffer()
 	}
 }
 
-MTL::RenderCommandEncoder* MetalRenderer::GetTemporaryRenderCommandEncoder(MTL::RenderPassDescriptor* renderPassDescriptor)
+MetalEncoder* MetalRenderer::GetTemporaryRenderCommandEncoder(MTL::RenderPassDescriptor* renderPassDescriptor)
 {
     EndEncoding();
 
     auto commandBuffer = GetCommandBuffer();
 
     auto pool = NS::AutoreleasePool::alloc()->init();
-    auto renderCommandEncoder = commandBuffer->renderCommandEncoder(renderPassDescriptor)->retain();
+    auto renderCommandEncoder = commandBuffer->renderCommandEncoder(renderPassDescriptor);
     pool->release();
 #ifdef CEMU_DEBUG_ASSERT
     renderCommandEncoder->setLabel(GetLabel("Temporary render command encoder", renderCommandEncoder));
@@ -1790,7 +1876,7 @@ MTL::RenderCommandEncoder* MetalRenderer::GetTemporaryRenderCommandEncoder(MTL::
 }
 
 // Some render passes clear the attachments, forceRecreate is supposed to be used in those cases
-MTL::RenderCommandEncoder* MetalRenderer::GetRenderCommandEncoder(bool forceRecreate)
+MetalEncoder* MetalRenderer::GetRenderCommandEncoder(bool forceRecreate)
 {
     bool fboChanged = m_state.m_fboChanged;
     m_state.m_fboChanged = false;
@@ -1829,7 +1915,7 @@ MTL::RenderCommandEncoder* MetalRenderer::GetRenderCommandEncoder(bool forceRecr
 
                 if (!needsNewRenderPass)
                 {
-                    return (MTL::RenderCommandEncoder*)m_commandEncoder;
+                    return (MetalEncoder*)m_commandEncoder;
                 }
             }
         }
@@ -1840,7 +1926,7 @@ MTL::RenderCommandEncoder* MetalRenderer::GetRenderCommandEncoder(bool forceRecr
     auto commandBuffer = GetCommandBuffer();
 
     auto pool = NS::AutoreleasePool::alloc()->init();
-    auto renderCommandEncoder = commandBuffer->renderCommandEncoder(m_state.m_activeFBO.m_fbo->GetRenderPassDescriptor())->retain();
+    auto renderCommandEncoder = commandBuffer->renderCommandEncoder(m_state.m_activeFBO.m_fbo->GetRenderPassDescriptor());
     pool->release();
 #ifdef CEMU_DEBUG_ASSERT
     renderCommandEncoder->setLabel(GetLabel("Render command encoder", renderCommandEncoder));
@@ -1860,13 +1946,13 @@ MTL::RenderCommandEncoder* MetalRenderer::GetRenderCommandEncoder(bool forceRecr
     return renderCommandEncoder;
 }
 
-MTL::ComputeCommandEncoder* MetalRenderer::GetComputeCommandEncoder()
+MetalEncoder* MetalRenderer::GetComputeCommandEncoder()
 {
     if (m_commandEncoder)
     {
         if (m_encoderType == MetalEncoderType::Compute)
         {
-            return (MTL::ComputeCommandEncoder*)m_commandEncoder;
+            return (MetalEncoder*)m_commandEncoder;
         }
 
         EndEncoding();
@@ -1875,7 +1961,7 @@ MTL::ComputeCommandEncoder* MetalRenderer::GetComputeCommandEncoder()
     auto commandBuffer = GetCommandBuffer();
 
     auto pool = NS::AutoreleasePool::alloc()->init();
-    auto computeCommandEncoder = commandBuffer->computeCommandEncoder()->retain();
+    auto computeCommandEncoder = commandBuffer->computeCommandEncoder();
     pool->release();
     m_commandEncoder = computeCommandEncoder;
     m_encoderType = MetalEncoderType::Compute;
@@ -1885,13 +1971,13 @@ MTL::ComputeCommandEncoder* MetalRenderer::GetComputeCommandEncoder()
     return computeCommandEncoder;
 }
 
-MTL::BlitCommandEncoder* MetalRenderer::GetBlitCommandEncoder()
+MetalEncoder* MetalRenderer::GetBlitCommandEncoder()
 {
     if (m_commandEncoder)
     {
         if (m_encoderType == MetalEncoderType::Blit)
         {
-            return (MTL::BlitCommandEncoder*)m_commandEncoder;
+            return (MetalEncoder*)m_commandEncoder;
         }
 
         EndEncoding();
@@ -1900,7 +1986,7 @@ MTL::BlitCommandEncoder* MetalRenderer::GetBlitCommandEncoder()
     auto commandBuffer = GetCommandBuffer();
 
     auto pool = NS::AutoreleasePool::alloc()->init();
-    auto blitCommandEncoder = commandBuffer->blitCommandEncoder()->retain();
+    auto blitCommandEncoder = commandBuffer->blitCommandEncoder();
     pool->release();
     m_commandEncoder = blitCommandEncoder;
     m_encoderType = MetalEncoderType::Blit;
@@ -1938,19 +2024,20 @@ void MetalRenderer::CommitCommandBuffer()
     if (!m_currentCommandBuffer.m_commited)
     {
         // Handled differently, since it seems like Metal doesn't always call the completion handler
-        //commandBuffer.m_commandBuffer->addCompletedHandler(^(MTL::CommandBuffer*) {
+        //commandBuffer.m_commandBuffer->addCompletedHandler(^(MetalSubmission*) {
         //    m_memoryManager->GetTemporaryBufferAllocator().CommandBufferFinished(commandBuffer.m_commandBuffer);
         //});
 
         // Signal event
-        m_eventValue = (m_eventValue + 1) % EVENT_VALUE_WRAP;
+        m_eventValue = m_currentCommandBuffer.m_commandBuffer->Ticket();
         auto mtlCommandBuffer = m_currentCommandBuffer.m_commandBuffer;
-        mtlCommandBuffer->encodeSignalEvent(m_event, m_eventValue);
+
 
         mtlCommandBuffer->commit();
         m_currentCommandBuffer.m_commited = true;
 
-        m_executingCommandBuffers.push_back(mtlCommandBuffer);
+        // The current submission and the in-flight list own independent references.
+        m_executingCommandBuffers.push_back(mtlCommandBuffer->retain());
 
         // Debug
         //m_commandQueue->insertDebugCaptureBoundary();
@@ -1965,6 +2052,10 @@ void MetalRenderer::ProcessFinishedCommandBuffers()
         auto commandBuffer = *it;
         if (CommandBufferCompleted(commandBuffer))
         {
+            if (m_performanceMonitor.IsTracing())
+                m_performanceMonitor.RecordSubmission(commandBuffer->Ticket(), commandBuffer->GPUStartTime(), commandBuffer->GPUEndTime(), commandBuffer->status() != MTL::CommandBufferStatusError);
+            if (commandBuffer->status() == MTL::CommandBufferStatusError)
+                cemuLog_log(LogType::Force, "Metal submission {} failed: {}", commandBuffer->Ticket(), commandBuffer->Error());
             m_memoryManager->CleanupBuffers(commandBuffer);
             commandBuffer->release();
             it = m_executingCommandBuffers.erase(it);
@@ -1989,7 +2080,11 @@ bool MetalRenderer::AcquireDrawable(bool mainWindow)
         m_state.m_usesSRGB = latteBufferUsesSRGB;
     }
 
-    return layer.AcquireDrawable();
+    const bool needsDrawable = layer.GetDrawable() == nullptr;
+    const bool acquired = layer.AcquireDrawable();
+    if (acquired && needsDrawable && m_commandQueue->IsNative())
+        GetCommandBuffer()->waitForDrawable(layer.GetDrawable());
+    return acquired;
 }
 
 /*
@@ -2044,7 +2139,7 @@ bool MetalRenderer::CheckIfRenderPassNeedsFlush(LatteDecompilerShader* shader)
 }
 */
 
-void MetalRenderer::BindStageResources(MTL::RenderCommandEncoder* renderCommandEncoder, LatteDecompilerShader* shader, bool usesGeometryShader)
+void MetalRenderer::BindStageResources(MetalEncoder* renderCommandEncoder, LatteDecompilerShader* shader, bool usesGeometryShader)
 {
     auto mtlShaderType = GetMtlShaderType(shader->shaderType, usesGeometryShader);
 
@@ -2295,7 +2390,7 @@ void MetalRenderer::CopyBufferToBuffer(MTL::Buffer* src, uint32 srcOffset, MTL::
     /*
     if (m_isAppleGPU && m_encoderType == MetalEncoderType::Render)
     {
-        auto renderCommandEncoder = static_cast<MTL::RenderCommandEncoder*>(m_commandEncoder);
+        auto renderCommandEncoder = static_cast<MetalEncoder*>(m_commandEncoder);
 
         MTL::Resource* barrierBuffers[] = {src};
         renderCommandEncoder->memoryBarrier(barrierBuffers, 1, after, after | MTL::RenderStageVertex);
@@ -2334,6 +2429,7 @@ void MetalRenderer::EnsureImGuiBackend()
     if (!ImGui::GetIO().BackendRendererUserData)
     {
         ImGui_ImplMetal_Init(m_device);
+        ImGui_ImplMetal_SetCompiler(GetMetal4Compiler());
         //ImGui_ImplMetal_CreateFontsTexture(m_device);
     }
 }

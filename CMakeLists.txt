@@ -99,7 +99,13 @@ endif()
 
 if (APPLE)
     enable_language(OBJC OBJCXX)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.4")
+    # CemuX targets native Apple Silicon and the Metal 4 SDK baseline.
+    if (NOT CMAKE_OSX_ARCHITECTURES)
+        set(CMAKE_OSX_ARCHITECTURES "arm64")
+    elseif (NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+        message(FATAL_ERROR "CemuX on macOS requires CMAKE_OSX_ARCHITECTURES=arm64")
+    endif()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0")
 endif()
 
 if (UNIX AND NOT APPLE)

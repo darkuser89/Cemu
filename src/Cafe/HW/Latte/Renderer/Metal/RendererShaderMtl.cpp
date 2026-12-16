@@ -14,7 +14,7 @@
 #define METAL_AIR_CACHE_SIZE (16 * 1024 * 1024)
 #define METAL_AIR_CACHE_BLOCK_COUNT (METAL_AIR_CACHE_SIZE / 512)
 
-static bool s_isLoadingShadersMtl{false};
+static std::atomic<bool> s_isLoadingShadersMtl{false};
 //static bool s_hasRAMFilesystem{false};
 //class FileCache* s_airCache{nullptr};
 
@@ -96,6 +96,7 @@ public:
 			job->m_compilationState.setValue(RendererShaderMtl::COMPILATION_STATE::COMPILING);
 			s_compilationQueueMutex.unlock();
 			// compile
+			NS_STACK_SCOPED auto pool = NS::AutoreleasePool::alloc()->init();
 			job->CompileInternal();
 			if (job->ShouldCountCompilation())
 			    ++g_compiled_shaders_async;
@@ -227,8 +228,22 @@ RendererShaderMtl::RendererShaderMtl(MetalRenderer* mtlRenderer, ShaderType type
 
 RendererShaderMtl::~RendererShaderMtl()
 {
+    // A queued/running compiler job holds a raw pointer to this shader. Remove a
+    // queued job or wait for its completion before releasing the function/source.
+    {
+        std::lock_guard lock(shaderMtlThreadPool.s_compilationQueueMutex);
+        if (m_compilationState.hasState(COMPILATION_STATE::QUEUED))
+        {
+            auto& queue = shaderMtlThreadPool.s_compilationQueue;
+            queue.erase(std::remove(queue.begin(), queue.end(), this), queue.end());
+            m_compilationState.setValue(COMPILATION_STATE::DONE);
+        }
+    }
+    m_compilationState.waitUntilValue(COMPILATION_STATE::DONE);
     if (m_function)
         m_function->release();
+    if (m_library)
+        m_library->release();
 }
 
 void RendererShaderMtl::PreponeCompilation(bool isRenderThread)
@@ -275,6 +290,7 @@ bool RendererShaderMtl::ShouldCountCompilation() const
 
 MTL::Library* RendererShaderMtl::LibraryFromSource()
 {
+    NS_STACK_SCOPED auto pool = NS::AutoreleasePool::alloc()->init();
     // Compile from source
     NS_STACK_SCOPED MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
     if (g_current_game_profile->GetShaderFastMath())
@@ -284,6 +300,18 @@ MTL::Library* RendererShaderMtl::LibraryFromSource()
     {
         // TODO: filter out based on GPU state
         options->setPreserveInvariance(true);
+    }
+
+    if (auto* compiler = m_mtlr->GetMetal4Compiler())
+    {
+        auto result = compiler->CompileLibraryAsync(m_mslCode, options).get();
+        if (!result.library)
+        {
+            cemuLog_log(LogType::Force, "failed to create Metal 4 library: {} -> {}", result.error, m_mslCode);
+            return nullptr;
+        }
+        // Match newLibrary's +1 ownership after LibraryResult goes out of scope.
+        return static_cast<MTL::Library*>(result.library.get())->retain();
     }
 
     NS::Error* error = nullptr;
@@ -353,7 +381,12 @@ void RendererShaderMtl::CompileInternal()
     }
 
     m_function = library->newFunction(ToNSString("main0"));
-    library->release();
+    // Metal 4 builds function descriptors from the library, rather than from
+    // MTLFunction. The reference renderer keeps its original ownership behavior.
+    if (m_mtlr->GetMetal4Compiler())
+        m_library = library;
+    else
+        library->release();
 
 	// Count shader compilation
 	if (ShouldCountCompilation())

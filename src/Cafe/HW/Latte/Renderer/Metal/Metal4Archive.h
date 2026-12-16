@@ -1,0 +1,78 @@
+#pragma once
+
+// Internal ObjC++ interface; SDK types stay out of renderer C++ translation units.
+#include "Metal4Compiler.h"
+#import <Metal/Metal.h>
+#include <condition_variable>
+#include <filesystem>
+#include <mutex>
+#include <vector>
+#include <functional>
+
+class Metal4ArchiveCache : public std::enable_shared_from_this<Metal4ArchiveCache>
+{
+public:
+    struct Batch
+    {
+        id<MTL4Compiler> compiler;
+        id<MTL4PipelineDataSetSerializer> serializer;
+        uint32_t submitted = 0;
+        uint32_t pending = 0;
+        uint32_t registered = 0;
+        std::vector<id<MTL4CompilerTask>> tasks;
+        bool sealed = false;
+        bool queued = false;
+    };
+    struct Lease
+    {
+        id<MTL4Compiler> compiler;
+        std::shared_ptr<Batch> batch;
+        bool tracked = false;
+        MTL4PipelineDescriptor* descriptor = nil;
+    };
+    Metal4ArchiveCache(id<MTLDevice> device, const Metal4Compiler::CacheOptions& options);
+    void LookupAsync(MTL4PipelineDescriptor* descriptor, std::function<void(id<MTLRenderPipelineState>)> completion);
+    Lease Acquire(id<MTL4Compiler> fallback);
+    void Register(const Lease& lease, id<MTL4CompilerTask> task);
+    void Complete(const Lease& lease);
+    void Flush();
+    Metal4Compiler::CacheStatistics Statistics() const;
+
+private:
+    struct Loaded
+    {
+        std::filesystem::path path;
+        id<MTL4Archive> archive;
+    };
+    struct File
+    {
+        std::filesystem::path path;
+        uint64_t size;
+        std::filesystem::file_time_type modified;
+    };
+    id<MTLDevice> m_device;
+    dispatch_queue_t m_writer;
+    Metal4Compiler::CacheOptions m_options;
+    std::filesystem::path m_directory;
+    std::string m_prefix;
+    mutable std::mutex m_mutex;
+    std::condition_variable m_condition;
+    std::mutex m_flushMutex;
+    std::shared_ptr<Batch> m_active;
+    std::vector<Loaded> m_loaded;
+    Metal4Compiler::CacheStatistics m_statistics;
+    uint32_t m_pending = 0;
+    uint32_t m_registering = 0;
+    uint32_t m_lookups = 0;
+    uint32_t m_batches = 0;
+    bool m_enabled = false;
+    bool m_flushing = false;
+    uint64_t m_idleGeneration = 0;
+
+    std::vector<File> Files(bool& complete) const;
+    bool IsOwnFile(const std::filesystem::path& path) const;
+    void Error(std::string error);
+    void QueueWrite(const std::shared_ptr<Batch>& batch); // m_mutex held
+    void ScheduleIdleFlush(); // m_mutex held
+    void Write(const std::shared_ptr<Batch>& batch);
+};

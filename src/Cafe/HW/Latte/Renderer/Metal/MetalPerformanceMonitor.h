@@ -1,5 +1,12 @@
 #pragma once
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <fmt/format.h>
+#include "Metal4Compiler.h"
+
 class MetalPerformanceMonitor
 {
 public:
@@ -10,9 +17,68 @@ public:
     uint32 m_manualVertexFetchDraws = 0;
     uint32 m_meshDraws = 0;
     uint32 m_triangleFans = 0;
+    uint32 m_draws = 0;
 
-    MetalPerformanceMonitor() = default;
-    ~MetalPerformanceMonitor() = default;
+    MetalPerformanceMonitor()
+    {
+        if (const char* path = std::getenv("CEMUX_METAL_TRACE"))
+        {
+            m_traceFile = std::fopen(path, "w");
+            if (m_traceFile)
+            {
+                m_gpuFile = std::fopen((std::string(path) + ".gpu.csv").c_str(), "w");
+                m_archiveFile = std::fopen((std::string(path) + ".archives.csv").c_str(), "w");
+            }
+        }
+        if (m_traceFile)
+            std::fputs("frame,elapsed_ms,interval_ms,gpu_allocated_bytes,inflight_submissions,submission,command_buffers,render_passes,draws,clears\n", m_traceFile);
+        if (m_gpuFile)
+            std::fputs("submission,gpu_start_s,gpu_end_s,duration_ms,success\n", m_gpuFile);
+        if (m_archiveFile)
+            std::fputs("frame,loaded,written,lookup_requests,hits,failures,disk_bytes\n", m_archiveFile);
+    }
+    ~MetalPerformanceMonitor()
+    {
+        if (m_traceFile)
+            std::fclose(m_traceFile);
+        if (m_gpuFile)
+            std::fclose(m_gpuFile);
+        if (m_archiveFile)
+            std::fclose(m_archiveFile);
+    }
+    MetalPerformanceMonitor(const MetalPerformanceMonitor&) = delete;
+    MetalPerformanceMonitor& operator=(const MetalPerformanceMonitor&) = delete;
+
+    bool IsTracing() const { return m_traceFile != nullptr; }
+    bool ShouldRecordArchiveStatistics() const { return m_archiveFile && m_frame % 30 == 0; }
+    void RecordArchiveStatistics(const Metal4Compiler::CacheStatistics& statistics)
+    {
+        fmt::print(m_archiveFile, "{},{},{},{},{},{},{}\n", m_frame,
+            statistics.archivesLoaded, statistics.archivesWritten, statistics.requestsWithArchives,
+            statistics.archiveHits, statistics.failures, statistics.diskBytes);
+        std::fflush(m_archiveFile);
+    }
+    void RecordSubmission(uint64 ticket, double start, double end, bool success)
+    {
+        if (!m_gpuFile)
+            return;
+        const double duration = start > 0 && end >= start ? (end - start) * 1000 : -1;
+        fmt::print(m_gpuFile, "{},{:.9f},{:.9f},{:.6f},{}\n", ticket, start, end, duration, success ? 1 : 0);
+        std::fflush(m_gpuFile);
+    }
+    void RecordFrame(uint64 allocatedBytes, size_t inflight, uint64 submission)
+    {
+        const auto now = Clock::now();
+        const double elapsed = std::chrono::duration<double, std::milli>(now - m_start).count();
+        const double interval = std::chrono::duration<double, std::milli>(now - m_previous).count();
+        m_previous = now;
+        // fmt's default formatting is independent of the application's locale.
+        fmt::print(m_traceFile, "{},{:.6f},{:.6f},{},{},{},{},{},{},{}\n",
+            ++m_frame, elapsed, interval, allocatedBytes, inflight,
+            submission, m_commandBuffers, m_renderPasses, m_draws, m_clears);
+        // Preserve complete records even on process termination without destructors.
+        std::fflush(m_traceFile);
+    }
 
     void ResetPerFrameData()
     {
@@ -22,5 +88,15 @@ public:
         m_manualVertexFetchDraws = 0;
         m_meshDraws = 0;
         m_triangleFans = 0;
+        m_draws = 0;
     }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    std::FILE* m_traceFile = nullptr;
+    std::FILE* m_gpuFile = nullptr;
+    std::FILE* m_archiveFile = nullptr;
+    Clock::time_point m_start = Clock::now();
+    Clock::time_point m_previous = m_start;
+    uint64 m_frame = 0;
 };

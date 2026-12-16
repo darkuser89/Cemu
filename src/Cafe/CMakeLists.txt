@@ -577,6 +577,11 @@ if(ENABLE_METAL)
         HW/Latte/Renderer/Metal/MetalBufferAllocator.h
         HW/Latte/Renderer/Metal/MetalCommon.h
         HW/Latte/Renderer/Metal/MetalCppImpl.cpp
+        HW/Latte/Renderer/Metal/Metal4Compiler.h
+        HW/Latte/Renderer/Metal/Metal4Compiler.mm
+        HW/Latte/Renderer/Metal/MetalCommand.h
+        HW/Latte/Renderer/Metal/MetalCommand.mm
+        HW/Latte/Renderer/Metal/MetalImGuiBridge.mm
         HW/Latte/Renderer/Metal/MetalDepthStencilCache.cpp
         HW/Latte/Renderer/Metal/MetalDepthStencilCache.h
         HW/Latte/Renderer/Metal/MetalLayer.h
@@ -610,6 +615,10 @@ if(ENABLE_METAL)
         HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitMSL.cpp
         HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitMSLHeader.hpp
     )
+
+    target_sources(CemuCafe PRIVATE HW/Latte/Renderer/Metal/Metal4Archive.h HW/Latte/Renderer/Metal/Metal4Archive.mm)
+    set_source_files_properties(HW/Latte/Renderer/Metal/Metal4Archive.mm HW/Latte/Renderer/Metal/Metal4Compiler.mm HW/Latte/Renderer/Metal/MetalCommand.mm HW/Latte/Renderer/Metal/MetalImGuiBridge.mm PROPERTIES
+        SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-fobjc-arc")
 
     target_link_libraries(CemuCafe PRIVATE
         "-framework Metal"

@@ -19,7 +19,7 @@ public:
 private:
 	class MetalRenderer* m_mtlr;
 
-	MTL::CommandBuffer* m_commandBuffer = nullptr;
+	MetalSubmission* m_commandBuffer = nullptr;
 
 	uint32 m_bufferOffset = 0;
 };

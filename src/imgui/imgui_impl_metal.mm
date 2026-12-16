@@ -33,6 +33,9 @@
 #include "imgui_impl_metal.h"
 #import <time.h>
 #import <Metal/Metal.h>
+#ifdef IMGUI_IMPL_METAL_CPP
+#include "Cafe/HW/Latte/Renderer/Metal/Metal4Compiler.h"
+#endif
 
 #pragma mark - Support classes
 
@@ -57,6 +60,9 @@
 // renderer backend. Stores the render pipeline state cache and the default
 // font texture, and manages the reusable buffer cache.
 @interface MetalContext : NSObject
+#ifdef IMGUI_IMPL_METAL_CPP
+@property (nonatomic, assign) Metal4Compiler* compiler;
+#endif
 @property (nonatomic, strong) id<MTLDevice>                 device;
 @property (nonatomic, strong) id<MTLDepthStencilState>      depthStencilState;
 @property (nonatomic, strong) FramebufferDescriptor*        framebufferDescriptor; // framebuffer descriptor for current frame; transient
@@ -70,9 +76,9 @@
 
 struct ImGui_ImplMetal_Data
 {
-    MetalContext*               SharedMetalContext;
+    MetalContext*               SharedMetalContext = nil;
 
-    ImGui_ImplMetal_Data()      { memset(this, 0, sizeof(*this)); }
+    ImGui_ImplMetal_Data() = default;
 };
 
 static ImGui_ImplMetal_Data*    ImGui_ImplMetal_CreateBackendData() { return IM_NEW(ImGui_ImplMetal_Data)(); }
@@ -84,6 +90,11 @@ static inline CFTimeInterval    GetMachAbsoluteTimeInSeconds()      { return (CF
 #ifdef IMGUI_IMPL_METAL_CPP
 
 #pragma mark - Dear ImGui Metal C++ Backend API
+
+void ImGui_ImplMetal_SetCompiler(Metal4Compiler* compiler)
+{
+    ImGui_ImplMetal_GetBackendData()->SharedMetalContext.compiler = compiler;
+}
 
 bool ImGui_ImplMetal_Init(MTL::Device* device)
 {
@@ -293,16 +304,20 @@ void ImGui_ImplMetal_RenderDrawData(ImDrawData* drawData, id<MTLCommandBuffer> c
         indexBufferOffset += (size_t)cmd_list->IdxBuffer.Size * sizeof(ImDrawIdx);
     }
 
+    // Completion can reach the main queue after renderer/context destruction.
+    // Address this context directly through ARC instead of looking up global
+    // ImGui backend data that may be concurrently destroyed or replaced.
+    __weak MetalContext* weakContext = bd->SharedMetalContext;
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer>)
     {
         dispatch_async(dispatch_get_main_queue(), ^{
-            ImGui_ImplMetal_Data* bd = ImGui_ImplMetal_GetBackendData();
-            if (bd != nullptr)
+            MetalContext* context = weakContext;
+            if (context != nil)
             {
-                @synchronized(bd->SharedMetalContext.bufferCache)
+                @synchronized(context.bufferCache)
                 {
-                    [bd->SharedMetalContext.bufferCache addObject:vertexBuffer];
-                    [bd->SharedMetalContext.bufferCache addObject:indexBuffer];
+                    [context.bufferCache addObject:vertexBuffer];
+                    [context.bufferCache addObject:indexBuffer];
                 }
             }
         });
@@ -519,7 +534,18 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
     "    return half4(in.color) * texColor;\n"
     "}\n";
 
-    id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:nil error:&error];
+    id<MTLLibrary> library;
+#ifdef IMGUI_IMPL_METAL_CPP
+    if (self.compiler)
+    {
+        auto result = self.compiler->CompileLibraryAsync(shaderSource.UTF8String, nullptr).get();
+        library = (__bridge id<MTLLibrary>)result.library.get();
+        if (!library)
+            NSLog(@"Error: failed to create Metal 4 overlay library: %s", result.error.c_str());
+    }
+    else
+#endif
+        library = [device newLibraryWithSource:shaderSource options:nil error:&error];
     if (library == nil)
     {
         NSLog(@"Error: failed to create Metal library: %@", error);
@@ -565,7 +591,19 @@ void ImGui_ImplMetal_DestroyDeviceObjects()
     pipelineDescriptor.depthAttachmentPixelFormat = self.framebufferDescriptor.depthPixelFormat;
     pipelineDescriptor.stencilAttachmentPixelFormat = self.framebufferDescriptor.stencilPixelFormat;
 
-    id<MTLRenderPipelineState> renderPipelineState = [device newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
+    id<MTLRenderPipelineState> renderPipelineState;
+#ifdef IMGUI_IMPL_METAL_CPP
+    if (self.compiler)
+    {
+        auto result = self.compiler->CompileRenderPipelineAsync((__bridge void*)pipelineDescriptor,
+            (__bridge void*)library, (__bridge void*)library).get();
+        renderPipelineState = (__bridge id<MTLRenderPipelineState>)result.pipeline.get();
+        if (!renderPipelineState)
+            NSLog(@"Error: failed to create Metal 4 overlay pipeline: %s", result.error.c_str());
+    }
+    else
+#endif
+        renderPipelineState = [device newRenderPipelineStateWithDescriptor:pipelineDescriptor error:&error];
     if (error != nil)
         NSLog(@"Error: failed to create Metal pipeline state: %@", error);
 

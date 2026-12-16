@@ -1,0 +1,244 @@
+#include "Metal4Compiler.h"
+#include "Metal4Archive.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+struct Metal4Compiler::Impl
+{
+    id<MTL4Compiler> compiler;
+    std::string error;
+    std::shared_ptr<Metal4ArchiveCache> archives;
+};
+
+Metal4Compiler::Metal4Compiler(void* device) : Metal4Compiler(device, CacheOptions{}) {}
+
+Metal4Compiler::Metal4Compiler(void* device, const CacheOptions& cacheOptions) : m_impl(std::make_unique<Impl>())
+{
+    @autoreleasepool
+    {
+        if (@available(macOS 26.0, *))
+        {
+            id<MTLDevice> nativeDevice = (__bridge id<MTLDevice>)device;
+            if ([nativeDevice supportsFamily:MTLGPUFamilyMetal4])
+            {
+                MTL4CompilerDescriptor* descriptor = [MTL4CompilerDescriptor new];
+                descriptor.label = @"CemuX shader compiler";
+                NSError* error = nil;
+                m_impl->compiler = [nativeDevice newCompilerWithDescriptor:descriptor error:&error];
+                if (!m_impl->compiler)
+                    m_impl->error = error.localizedDescription.UTF8String ?: "Unable to create Metal 4 compiler";
+                else if (!cacheOptions.directory.empty())
+                    m_impl->archives = std::make_shared<Metal4ArchiveCache>(nativeDevice, cacheOptions);
+            }
+        }
+    }
+}
+
+Metal4Compiler::~Metal4Compiler() { FlushCache(); }
+
+void Metal4Compiler::FlushCache()
+{
+    if (m_impl->archives) m_impl->archives->Flush();
+}
+
+Metal4Compiler::CacheStatistics Metal4Compiler::GetCacheStatistics() const
+{
+    return m_impl->archives ? m_impl->archives->Statistics() : CacheStatistics{};
+}
+
+bool Metal4Compiler::IsAvailable() const { return m_impl->compiler != nil; }
+const std::string& Metal4Compiler::GetError() const { return m_impl->error; }
+
+std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(std::string_view source, void* options)
+{
+    struct Request
+    {
+        std::promise<LibraryResult> promise;
+        MTL4LibraryDescriptor* descriptor;
+    };
+    auto request = std::make_shared<Request>();
+    auto future = request->promise.get_future();
+    @autoreleasepool
+    {
+        if (!IsAvailable())
+        {
+            request->promise.set_value({{}, "Metal 4 compiler unavailable"});
+            return future;
+        }
+        MTL4LibraryDescriptor* descriptor = [MTL4LibraryDescriptor new];
+        request->descriptor = descriptor;
+        descriptor.source = [[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding];
+        descriptor.options = (__bridge MTLCompileOptions*)options;
+        if (!descriptor.source)
+        {
+            request->promise.set_value({{}, "Shader source is not valid UTF-8"});
+            return future;
+        }
+        [m_impl->compiler newLibraryWithDescriptor:descriptor completionHandler:^(id<MTLLibrary> library, NSError* error) {
+            @autoreleasepool
+            {
+                LibraryResult result;
+                if (library)
+                    result.library = std::shared_ptr<void>((__bridge_retained void*)library, [](void* value) { CFRelease(value); });
+                else
+                    result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no shader library";
+                request->promise.set_value(std::move(result));
+            }
+        }];
+    }
+    return future;
+}
+
+namespace
+{
+MTL4LibraryFunctionDescriptor* FunctionDescriptor(id<MTLFunction> function, void* library)
+{
+    if (!function || !library)
+        return nil;
+    auto descriptor = [MTL4LibraryFunctionDescriptor new];
+    descriptor.library = (__bridge id<MTLLibrary>)library;
+    descriptor.name = function.name;
+    return descriptor;
+}
+
+template<typename OldDescriptor, typename NewDescriptor>
+void CopyFragmentState(OldDescriptor* source, NewDescriptor* destination)
+{
+    destination.label = source.label;
+    destination.rasterizationEnabled = source.rasterizationEnabled;
+    destination.rasterSampleCount = source.rasterSampleCount;
+    destination.alphaToCoverageState = source.alphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+    destination.alphaToOneState = source.alphaToOneEnabled ? MTL4AlphaToOneStateEnabled : MTL4AlphaToOneStateDisabled;
+    destination.maxVertexAmplificationCount = source.maxVertexAmplificationCount;
+    destination.supportIndirectCommandBuffers = source.supportIndirectCommandBuffers ? MTL4IndirectCommandBufferSupportStateEnabled : MTL4IndirectCommandBufferSupportStateDisabled;
+    for (NSUInteger i = 0; i < 8; ++i)
+    {
+        auto attachment = source.colorAttachments[i];
+        auto target = destination.colorAttachments[i];
+        target.pixelFormat = attachment.pixelFormat;
+        target.blendingState = attachment.blendingEnabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+        target.sourceRGBBlendFactor = attachment.sourceRGBBlendFactor;
+        target.destinationRGBBlendFactor = attachment.destinationRGBBlendFactor;
+        target.rgbBlendOperation = attachment.rgbBlendOperation;
+        target.sourceAlphaBlendFactor = attachment.sourceAlphaBlendFactor;
+        target.destinationAlphaBlendFactor = attachment.destinationAlphaBlendFactor;
+        target.alphaBlendOperation = attachment.alphaBlendOperation;
+        target.writeMask = attachment.writeMask;
+    }
+    // Metal 4 render pipelines do not declare depth/stencil pixel formats.
+    // These remain concrete formats on the render pass attachments.
+}
+
+struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
+{
+    id<MTL4Compiler> compiler;
+    MTL4PipelineDescriptor* descriptor;
+    std::shared_ptr<Metal4ArchiveCache> archives;
+    std::shared_ptr<std::promise<Metal4Compiler::PipelineResult>> promise;
+
+    void Publish(id<MTLRenderPipelineState> pipeline, NSError* error)
+    {
+        Metal4Compiler::PipelineResult result;
+        if (pipeline)
+            result.pipeline = std::shared_ptr<void>((__bridge_retained void*)pipeline, [](void* value) { CFRelease(value); });
+        else
+            result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no render pipeline";
+        promise->set_value(std::move(result));
+    }
+    void Compile()
+    {
+        auto lease = archives ? archives->Acquire(compiler) : Metal4ArchiveCache::Lease{compiler, {}};
+        lease.descriptor = descriptor;
+        auto self = shared_from_this();
+        auto task = [lease.compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil
+            completionHandler:^(id<MTLRenderPipelineState> pipeline, NSError* error) {
+                @autoreleasepool
+                {
+                    self->Publish(pipeline, error);
+                    if (self->archives) self->archives->Complete(lease);
+                }
+            }];
+        if (archives) archives->Register(lease, task);
+    }
+    void Start()
+    {
+        if (!archives) { Compile(); return; }
+        auto self = shared_from_this();
+        archives->LookupAsync(descriptor, [self](id<MTLRenderPipelineState> pipeline) {
+            if (pipeline) self->Publish(pipeline, nil);
+            else self->Compile();
+        });
+    }
+};
+}
+
+std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelineAsync(
+    void* descriptor, void* vertexOrObjectLibrary, void* fragmentLibrary, void* meshLibrary)
+{
+    auto promise = std::make_shared<std::promise<PipelineResult>>();
+    auto future = promise->get_future();
+    @autoreleasepool
+    {
+        if (!IsAvailable() || !descriptor || !vertexOrObjectLibrary)
+        {
+            promise->set_value({{}, "Metal 4 pipeline is missing compiler, descriptor or vertex library"});
+            return future;
+        }
+        id source = (__bridge id)descriptor;
+        MTL4PipelineDescriptor* nativeDescriptor;
+        bool missingStage = false;
+        bool archiveEligible = false;
+        if ([source isKindOfClass:[MTLMeshRenderPipelineDescriptor class]])
+        {
+            MTLMeshRenderPipelineDescriptor* old = source;
+            auto native = [MTL4MeshRenderPipelineDescriptor new];
+            CopyFragmentState(old, native);
+            archiveEligible = native.rasterizationEnabled;
+            native.objectFunctionDescriptor = FunctionDescriptor(old.objectFunction, vertexOrObjectLibrary);
+            native.meshFunctionDescriptor = FunctionDescriptor(old.meshFunction, meshLibrary);
+            native.fragmentFunctionDescriptor = FunctionDescriptor(old.fragmentFunction, fragmentLibrary);
+            native.maxTotalThreadsPerObjectThreadgroup = old.maxTotalThreadsPerObjectThreadgroup;
+            native.maxTotalThreadsPerMeshThreadgroup = old.maxTotalThreadsPerMeshThreadgroup;
+            native.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = old.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth;
+            native.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = old.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
+            native.payloadMemoryLength = old.payloadMemoryLength;
+            native.maxTotalThreadgroupsPerMeshGrid = old.maxTotalThreadgroupsPerMeshGrid;
+            missingStage = !native.objectFunctionDescriptor || !native.meshFunctionDescriptor || (old.fragmentFunction && !native.fragmentFunctionDescriptor);
+            nativeDescriptor = native;
+        }
+        else if ([source isKindOfClass:[MTLRenderPipelineDescriptor class]])
+        {
+            MTLRenderPipelineDescriptor* old = source;
+            auto native = [MTL4RenderPipelineDescriptor new];
+            CopyFragmentState(old, native);
+            archiveEligible = native.rasterizationEnabled;
+            native.vertexFunctionDescriptor = FunctionDescriptor(old.vertexFunction, vertexOrObjectLibrary);
+            native.fragmentFunctionDescriptor = FunctionDescriptor(old.fragmentFunction, fragmentLibrary);
+            native.vertexDescriptor = old.vertexDescriptor;
+            native.inputPrimitiveTopology = old.inputPrimitiveTopology;
+            missingStage = !native.vertexFunctionDescriptor || (old.fragmentFunction && !native.fragmentFunctionDescriptor);
+            nativeDescriptor = native;
+        }
+        else
+        {
+            promise->set_value({{}, "Unsupported Metal render pipeline descriptor"});
+            return future;
+        }
+        if (missingStage)
+        {
+            promise->set_value({{}, "Metal 4 pipeline is missing a shader stage library"});
+            return future;
+        }
+        auto request = std::make_shared<PipelineRequest>();
+        request->compiler = m_impl->compiler;
+        request->descriptor = nativeDescriptor;
+        // Capturing vertex-only pipelines can fault in the system compiler's
+        // function-key serialization. Keep these on the native base compiler;
+        // their pipeline state and execution path remain unchanged.
+        if (archiveEligible) request->archives = m_impl->archives;
+        request->promise = promise;
+        request->Start();
+    }
+    return future;
+}

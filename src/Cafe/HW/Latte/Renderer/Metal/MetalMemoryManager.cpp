@@ -8,6 +8,41 @@
 #include "HW/MMU/MMU.h"
 #include "config/CemuConfig.h"
 
+MetalMemoryManager::MetalMemoryManager(MetalRenderer* metalRenderer)
+    : m_mtlr{metalRenderer},
+      m_stagingAllocator(m_mtlr, m_mtlr->GetOptimalBufferStorageMode(), 32u * 1024 * 1024),
+      m_indexAllocator(m_mtlr, m_mtlr->GetOptimalBufferStorageMode(), 4u * 1024 * 1024)
+{
+    // The renderer queries NeedsReducedLatency() before allocating the cache.
+    m_metalBufferCacheMode = g_current_game_profile->GetBufferCacheMode();
+
+    if (m_metalBufferCacheMode == MetalBufferCacheMode::Auto)
+    {
+        // TODO: do this for all unified memory systems?
+        if (m_mtlr->IsAppleGPU())
+        {
+            switch (CafeSystem::GetForegroundTitleId())
+            {
+            // The Legend of Zelda: Wind Waker HD
+            case 0x0005000010143600: // EUR
+            case 0x0005000010143500: // USA
+            case 0x0005000010143400: // JPN
+                // TODO: use host instead?
+                m_metalBufferCacheMode = MetalBufferCacheMode::DeviceShared;
+                break;
+            default:
+                m_metalBufferCacheMode = MetalBufferCacheMode::DevicePrivate;
+                break;
+            }
+        }
+        else
+        {
+            m_metalBufferCacheMode = MetalBufferCacheMode::DevicePrivate;
+        }
+    }
+
+}
+
 MetalMemoryManager::~MetalMemoryManager()
 {
     if (m_bufferCache)
@@ -35,33 +70,6 @@ void MetalMemoryManager::ReleaseTextureUploadBuffer(uint8* mem)
 void MetalMemoryManager::InitBufferCache(size_t size)
 {
     cemu_assert_debug(!m_bufferCache);
-
-    m_metalBufferCacheMode = g_current_game_profile->GetBufferCacheMode();
-
-    if (m_metalBufferCacheMode == MetalBufferCacheMode::Auto)
-    {
-        // TODO: do this for all unified memory systems?
-        if (m_mtlr->IsAppleGPU())
-        {
-            switch (CafeSystem::GetForegroundTitleId())
-            {
-            // The Legend of Zelda: Wind Waker HD
-            case 0x0005000010143600: // EUR
-            case 0x0005000010143500: // USA
-            case 0x0005000010143400: // JPN
-                // TODO: use host instead?
-                m_metalBufferCacheMode = MetalBufferCacheMode::DeviceShared;
-                break;
-            default:
-                m_metalBufferCacheMode = MetalBufferCacheMode::DevicePrivate;
-                break;
-            }
-        }
-        else
-        {
-            m_metalBufferCacheMode = MetalBufferCacheMode::DevicePrivate;
-        }
-    }
 
     // First, try to import the host memory as a buffer
     if (m_metalBufferCacheMode == MetalBufferCacheMode::Host)

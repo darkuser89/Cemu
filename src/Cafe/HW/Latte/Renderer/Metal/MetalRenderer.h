@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Renderer/Metal/MetalPerformanceMonitor.h"
 #include "Cafe/HW/Latte/Renderer/Metal/MetalOutputShaderCache.h"
 #include "Cafe/HW/Latte/Renderer/Metal/MetalAttachmentsInfo.h"
+#include "Cafe/HW/Latte/Renderer/Metal/Metal4Compiler.h"
 
 enum MetalGeneralShaderType
 {
@@ -124,7 +125,7 @@ struct MetalState
 
 struct MetalCommandBuffer
 {
-    MTL::CommandBuffer* m_commandBuffer = nullptr;
+    MetalSubmission* m_commandBuffer = nullptr;
     bool m_commited = false;
 };
 
@@ -161,6 +162,10 @@ public:
 	MTL::Device* GetDevice() const {
         return m_device;
     }
+
+    Metal4Compiler* GetMetal4Compiler() const { return m_metal4Compiler.get(); }
+    MTL::RenderPipelineState* CreateRenderPipeline(MTL::RenderPipelineDescriptor* descriptor,
+        MTL::Library* vertexLibrary, MTL::Library* fragmentLibrary);
 
 	void InitializeLayer(const Vector2i& size, bool mainWindow);
 	void ShutdownLayer(bool mainWindow);
@@ -278,17 +283,18 @@ public:
         return (m_currentCommandBuffer.m_commandBuffer && !m_currentCommandBuffer.m_commited);
     }
 
-	MTL::CommandBuffer* GetCurrentCommandBuffer() const
+	MetalSubmission* GetCurrentCommandBuffer() const
     {
         cemu_assert_debug(m_currentCommandBuffer.m_commandBuffer);
 
         return m_currentCommandBuffer.m_commandBuffer;
     }
 
-    MTL::CommandBuffer* GetAndRetainCurrentCommandBufferIfNotCompleted() const
+    MetalSubmission* GetAndRetainCurrentCommandBufferIfNotCompleted() const
     {
         // The command buffer has been commited and has finished execution
-        if (m_currentCommandBuffer.m_commited && m_executingCommandBuffers.size() == 0)
+        if (!m_currentCommandBuffer.m_commandBuffer ||
+            (m_currentCommandBuffer.m_commited && m_executingCommandBuffers.empty()))
             return nullptr;
 
         return GetCurrentCommandBuffer()->retain();
@@ -299,7 +305,7 @@ public:
         m_commitTreshold = m_recordedDrawcalls + 8;
     }
 
-    MTL::CommandEncoder* GetCommandEncoder()
+    MetalEncoder* GetCommandEncoder()
     {
         return m_commandEncoder;
     }
@@ -331,15 +337,15 @@ public:
         return m_state.m_encoderState;
     }
 
-    void SetBuffer(MTL::RenderCommandEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Buffer* buffer, size_t offset, uint32 index);
-    void SetTexture(MTL::RenderCommandEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Texture* texture, uint32 index);
-    void SetSamplerState(MTL::RenderCommandEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::SamplerState* samplerState, uint32 index);
+    void SetBuffer(MetalEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Buffer* buffer, size_t offset, uint32 index);
+    void SetTexture(MetalEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::Texture* texture, uint32 index);
+    void SetSamplerState(MetalEncoder* renderCommandEncoder, MetalShaderType shaderType, MTL::SamplerState* samplerState, uint32 index);
 
-	MTL::CommandBuffer* GetCommandBuffer();
-	MTL::RenderCommandEncoder* GetTemporaryRenderCommandEncoder(MTL::RenderPassDescriptor* renderPassDescriptor);
-	MTL::RenderCommandEncoder* GetRenderCommandEncoder(bool forceRecreate = false);
-    MTL::ComputeCommandEncoder* GetComputeCommandEncoder();
-    MTL::BlitCommandEncoder* GetBlitCommandEncoder();
+	MetalSubmission* GetCommandBuffer();
+	MetalEncoder* GetTemporaryRenderCommandEncoder(MTL::RenderPassDescriptor* renderPassDescriptor);
+	MetalEncoder* GetRenderCommandEncoder(bool forceRecreate = false);
+    MetalEncoder* GetComputeCommandEncoder();
+    MetalEncoder* GetBlitCommandEncoder();
     void EndEncoding();
     void CommitCommandBuffer();
     void ProcessFinishedCommandBuffers();
@@ -347,7 +353,7 @@ public:
     bool AcquireDrawable(bool mainWindow);
 
     //bool CheckIfRenderPassNeedsFlush(LatteDecompilerShader* shader);
-    void BindStageResources(MTL::RenderCommandEncoder* renderCommandEncoder, LatteDecompilerShader* shader, bool usesGeometryShader);
+    void BindStageResources(MetalEncoder* renderCommandEncoder, LatteDecompilerShader* shader, bool usesGeometryShader);
 
     void ClearColorTextureInternal(MTL::Texture* mtlTexture, sint32 sliceIndex, sint32 mipIndex, float r, float g, float b, float a);
 
@@ -474,8 +480,9 @@ private:
 	bool m_positionInvariance;
 
 	// Metal objects
+    std::unique_ptr<Metal4Compiler> m_metal4Compiler;
 	MTL::Device* m_device = nullptr;
-	MTL::CommandQueue* m_commandQueue;
+	MetalCommandQueue* m_commandQueue = nullptr;
 
 	// Feature support
 	bool m_isAppleGPU;
@@ -495,14 +502,14 @@ private:
 
 	// Pipelines
 	MTL::RenderPipelineDescriptor* m_copyDepthToColorDesc;
+    MTL::Library* m_utilityLibrary = nullptr;
 	std::map<MTL::PixelFormat, MTL::RenderPipelineState*> m_copyDepthToColorPipelines;
 
 	// Void vertex pipelines
 	class MetalVoidVertexPipeline* m_copyBufferToBufferPipeline;
 
 	// Synchronization resources
-	MTL::Event* m_event;
-	int32_t m_eventValue = -1;
+    uint64_t m_eventValue = 0;
 
 	// Resources
 	MTL::SamplerState* m_nearestSampler;
@@ -526,14 +533,14 @@ private:
     	uint64* m_resultsPtr;
     	uint32 m_currentIndex = 0;
         bool m_active = false;
-        MTL::CommandBuffer* m_lastCommandBuffer = nullptr;
+        MetalSubmission* m_lastCommandBuffer = nullptr;
 	} m_occlusionQuery;
 
 	// Active objects
 	MetalCommandBuffer m_currentCommandBuffer{};
-	std::vector<MTL::CommandBuffer*> m_executingCommandBuffers;
+	std::vector<MetalSubmission*> m_executingCommandBuffers;
 	MetalEncoderType m_encoderType = MetalEncoderType::None;
-	MTL::CommandEncoder* m_commandEncoder = nullptr;
+	MetalEncoder* m_commandEncoder = nullptr;
 
     uint32 m_recordedDrawcalls;
     uint32 m_defaultCommitTreshlod;

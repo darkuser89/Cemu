@@ -2,6 +2,7 @@
 
 #include <Foundation/Foundation.hpp>
 #include <Metal/Metal.hpp>
+#include "MetalCommand.h"
 
 #include "Cafe/HW/Latte/Core/LatteConst.h"
 
@@ -93,7 +94,7 @@ inline bool IsValidDepthTextureType(Latte::E_DIM dim)
     return (dim == Latte::E_DIM::DIM_2D || dim == Latte::E_DIM::DIM_2D_MSAA || dim == Latte::E_DIM::DIM_2D_ARRAY || dim == Latte::E_DIM::DIM_2D_ARRAY_MSAA || dim == Latte::E_DIM::DIM_CUBEMAP);
 }
 
-inline bool CommandBufferCompleted(MTL::CommandBuffer* commandBuffer)
+inline bool CommandBufferCompleted(MetalSubmission* commandBuffer)
 {
     auto status = commandBuffer->status();
     return (status == MTL::CommandBufferStatusCompleted || status == MTL::CommandBufferStatusError);

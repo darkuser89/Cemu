@@ -7,7 +7,7 @@
 class MetalMemoryManager
 {
 public:
-    MetalMemoryManager(class MetalRenderer* metalRenderer) : m_mtlr{metalRenderer}, m_stagingAllocator(m_mtlr, m_mtlr->GetOptimalBufferStorageMode(), 32u * 1024 * 1024), m_indexAllocator(m_mtlr, m_mtlr->GetOptimalBufferStorageMode(), 4u * 1024 * 1024) {}
+    MetalMemoryManager(class MetalRenderer* metalRenderer);
     ~MetalMemoryManager();
 
     MetalSynchronizedRingAllocator& GetStagingAllocator()
@@ -25,7 +25,7 @@ public:
         return m_bufferCache;
     }
 
-    void CleanupBuffers(MTL::CommandBuffer* latestFinishedCommandBuffer)
+    void CleanupBuffers(MetalSubmission* latestFinishedCommandBuffer)
     {
         m_stagingAllocator.CleanupBuffer(latestFinishedCommandBuffer);
         m_indexAllocator.CleanupBuffer(latestFinishedCommandBuffer);
@@ -70,7 +70,7 @@ private:
     MetalSynchronizedHeapAllocator m_indexAllocator;
 
     MTL::Buffer* m_bufferCache = nullptr;
-    MetalBufferCacheMode m_metalBufferCacheMode;
-    MPTR m_importedMemBaseAddress;
+    MetalBufferCacheMode m_metalBufferCacheMode = MetalBufferCacheMode::Auto;
+    MPTR m_importedMemBaseAddress = 0;
     size_t m_hostAllocationSize = 0;
 };

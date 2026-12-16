@@ -5,6 +5,8 @@
 #include "util/helpers/fspinlock.h"
 #include "util/math/vector2.h"
 
+struct CachedPipeline;
+
 class MetalPipelineCache
 {
 public:
@@ -12,6 +14,7 @@ public:
 
     MetalPipelineCache(class MetalRenderer* metalRenderer);
     ~MetalPipelineCache();
+    void StopCompilation(); // drain before freeing shaders or the renderer
 
     PipelineObject* GetRenderPipelineState(const LatteFetchShader* fetchShader, const LatteDecompilerShader* vertexShader, const LatteDecompilerShader* geometryShader, const LatteDecompilerShader* pixelShader, const class MetalAttachmentsInfo& lastUsedAttachmentsInfo, const class MetalAttachmentsInfo& activeAttachmentsInfo, Vector2i extend, uint32 indexCount, const LatteContextRegister& lcr);
 
@@ -31,13 +34,18 @@ private:
     std::map<uint64, PipelineObject*> m_pipelineCache;
     FSpinlock m_pipelineCacheLock;
 
-	std::thread* m_pipelineCacheStoreThread;
+    std::thread m_pipelineCacheStoreThread;
+    ConcurrentQueue<CachedPipeline*> m_pipelineCachingQueue;
+    std::vector<std::thread> m_runtimeCompilationThreads;
+    ConcurrentQueue<MetalPipelineCompiler*> m_runtimeCompilationQueue;
+    std::vector<std::thread> m_cacheCompilationThreads;
+    void QueuePipeline(MetalPipelineCompiler* compiler);
 
-	class FileCache* s_cache;
+	class FileCache* s_cache = nullptr;
 
 	std::atomic_uint32_t m_numCompilationThreads{ 0 };
 	ConcurrentQueue<std::vector<uint8>> m_compilationQueue;
-	std::atomic_uint32_t m_compilationCount;
+	std::atomic_uint32_t m_compilationCount{0};
 
     static uint64 CalculatePipelineHash(const LatteFetchShader* fetchShader, const LatteDecompilerShader* vertexShader, const LatteDecompilerShader* geometryShader, const LatteDecompilerShader* pixelShader, const class MetalAttachmentsInfo& lastUsedAttachmentsInfo, const class MetalAttachmentsInfo& activeAttachmentsInfo, const LatteContextRegister& lcr);
 

@@ -34,7 +34,7 @@ bool MetalLayerHandle::AcquireDrawable()
     return true;
 }
 
-void MetalLayerHandle::PresentDrawable(MTL::CommandBuffer* commandBuffer)
+void MetalLayerHandle::PresentDrawable(MetalSubmission* commandBuffer)
 {
     commandBuffer->presentDrawable(m_drawable);
     m_drawable = nullptr;

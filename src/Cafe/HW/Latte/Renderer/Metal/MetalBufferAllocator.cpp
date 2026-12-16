@@ -1,5 +1,11 @@
 #include "Cafe/HW/Latte/Renderer/Metal/MetalBufferAllocator.h"
 
+MetalSynchronizedRingAllocator::~MetalSynchronizedRingAllocator()
+{
+    for (auto& buffer : m_buffers)
+        buffer.mtlBuffer->release();
+}
+
 MetalBufferChunkedHeap::~MetalBufferChunkedHeap()
 {
 	for (auto& chunk : m_chunkBuffers)
@@ -111,7 +117,7 @@ void MetalSynchronizedRingAllocator::FlushReservation(AllocatorReservation_t& up
     }
 }
 
-void MetalSynchronizedRingAllocator::CleanupBuffer(MTL::CommandBuffer* latestFinishedCommandBuffer)
+void MetalSynchronizedRingAllocator::CleanupBuffer(MetalSubmission* latestFinishedCommandBuffer)
 {
 	for (auto& itr : m_buffers)
 	{
@@ -186,10 +192,15 @@ MetalSynchronizedHeapAllocator::AllocatorReservation* MetalSynchronizedHeapAlloc
 void MetalSynchronizedHeapAllocator::FreeReservation(AllocatorReservation* uploadReservation)
 {
 	// put the allocation on a delayed release queue for the current command buffer
-	MTL::CommandBuffer* currentCommandBuffer = m_mtlr->GetCurrentCommandBuffer();
+	MetalSubmission* currentCommandBuffer = m_mtlr->GetAndRetainCurrentCommandBufferIfNotCompleted();
 	auto it = std::find_if(m_activeAllocations.begin(), m_activeAllocations.end(), [&uploadReservation](const TrackedAllocation& allocation) { return allocation.allocation.chunkIndex == uploadReservation->bufferIndex && allocation.allocation.offset == uploadReservation->bufferOffset; });
 	cemu_assert_debug(it != m_activeAllocations.end());
-	m_releaseQueue[currentCommandBuffer].emplace_back(it->allocation);
+    if (currentCommandBuffer && !CommandBufferCompleted(currentCommandBuffer))
+        m_releaseQueue[currentCommandBuffer].emplace_back(it->allocation);
+    else
+        m_chunkedHeap.free(it->allocation);
+    if (currentCommandBuffer)
+        currentCommandBuffer->release();
 	m_activeAllocations.erase(it);
 	m_poolAllocatorReservation.freeObj(uploadReservation);
 }
@@ -202,7 +213,7 @@ void MetalSynchronizedHeapAllocator::FlushReservation(AllocatorReservation* uplo
 	}
 }
 
-void MetalSynchronizedHeapAllocator::CleanupBuffer(MTL::CommandBuffer* latestFinishedCommandBuffer)
+void MetalSynchronizedHeapAllocator::CleanupBuffer(MetalSubmission* latestFinishedCommandBuffer)
 {
     auto it = m_releaseQueue.find(latestFinishedCommandBuffer);
     if (it == m_releaseQueue.end())

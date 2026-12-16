@@ -24,5 +24,5 @@ private:
 
 	MetalQueryRange m_range = {INVALID_UINT32, INVALID_UINT32};
 	// TODO: make this a list of command buffers?
-	MTL::CommandBuffer* m_commandBuffer = nullptr;
+	MetalSubmission* m_commandBuffer = nullptr;
 };

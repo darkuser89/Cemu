@@ -15,7 +15,7 @@ public:
 
     bool AcquireDrawable();
 
-    void PresentDrawable(MTL::CommandBuffer* commandBuffer);
+    void PresentDrawable(MetalSubmission* commandBuffer);
 
     CA::MetalLayer* GetLayer() const { return m_layer.get(); }
 

@@ -263,6 +263,11 @@ void SetFragmentState(T* desc, const MetalAttachmentsInfo& lastUsedAttachmentsIn
 	}
 }
 
+MetalPipelineCompiler::MetalPipelineCompiler(MetalRenderer* metalRenderer, PipelineObject& pipelineObj)
+    : m_mtlr{metalRenderer}, m_pipelineObj{pipelineObj}
+{
+}
+
 MetalPipelineCompiler::~MetalPipelineCompiler()
 {
     /*
@@ -301,7 +306,10 @@ void MetalPipelineCompiler::InitFromState(const LatteFetchShader* fetchShader, c
     if (geometryShader)
         m_geometryShaderMtl = static_cast<RendererShaderMtl*>(geometryShader->shader);
     else if (UseRectEmulation(lcr))
-        m_geometryShaderMtl = rectsEmulationGS_generate(m_mtlr, vertexShader, lcr);
+    {
+        m_ownedGeometryShader.reset(rectsEmulationGS_generate(m_mtlr, vertexShader, lcr));
+        m_geometryShaderMtl = m_ownedGeometryShader.get();
+    }
     else
         m_geometryShaderMtl = nullptr;
     m_pixelShaderMtl = static_cast<RendererShaderMtl*>(pixelShader->shader);
@@ -314,6 +322,7 @@ void MetalPipelineCompiler::InitFromState(const LatteFetchShader* fetchShader, c
 
 bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool showInOverlay)
 {
+    NS_STACK_SCOPED auto pool = NS::AutoreleasePool::alloc()->init();
     if (m_usesGeometryShader && !m_mtlr->SupportsMeshShaders())
         return false;
 
@@ -338,7 +347,16 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
 			return false;
 	}
 
-	// Compile
+    if (!m_vertexShaderMtl || !m_vertexShaderMtl->GetFunction() ||
+        (m_usesGeometryShader && (!m_geometryShaderMtl || !m_geometryShaderMtl->GetFunction())) ||
+        (m_rasterizationEnabled && (!m_pixelShaderMtl || !m_pixelShaderMtl->GetFunction())))
+    {
+        cemuLog_log(LogType::Force, "Metal pipeline cannot compile because a shader stage failed");
+        return false;
+    }
+
+    // Populate the existing state description in both modes. The native compiler
+    // translates it to MTL4 regular/mesh descriptors without changing guest state.
     MTL::RenderPipelineState* pipeline = nullptr;
     NS::Error* error = nullptr;
 
@@ -356,7 +374,6 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
 #ifdef CEMU_DEBUG_ASSERT
         desc->setLabel(GetLabel("Mesh render pipeline state", desc));
 #endif
-       	pipeline = m_mtlr->GetDevice()->newRenderPipelineState(desc, MTL::PipelineOptionNone, nullptr, &error);
     }
     else
     {
@@ -370,8 +387,22 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
 #ifdef CEMU_DEBUG_ASSERT
         desc->setLabel(GetLabel("Render pipeline state", desc));
 #endif
-       	pipeline = m_mtlr->GetDevice()->newRenderPipelineState(desc, MTL::PipelineOptionNone, nullptr, &error);
     }
+    std::string nativeError;
+    if (auto* compiler = m_mtlr->GetMetal4Compiler())
+    {
+        auto result = compiler->CompileRenderPipelineAsync(m_pipelineDescriptor,
+            m_vertexShaderMtl->GetLibrary(),
+            m_rasterizationEnabled ? m_pixelShaderMtl->GetLibrary() : nullptr,
+            m_usesGeometryShader ? m_geometryShaderMtl->GetLibrary() : nullptr).get();
+        if (result.pipeline)
+            pipeline = static_cast<MTL::RenderPipelineState*>(result.pipeline.get())->retain();
+        nativeError = std::move(result.error);
+    }
+    else if (m_usesGeometryShader)
+        pipeline = m_mtlr->GetDevice()->newRenderPipelineState(static_cast<MTL::MeshRenderPipelineDescriptor*>(m_pipelineDescriptor), MTL::PipelineOptionNone, nullptr, &error);
+    else
+        pipeline = m_mtlr->GetDevice()->newRenderPipelineState(static_cast<MTL::RenderPipelineDescriptor*>(m_pipelineDescriptor), MTL::PipelineOptionNone, nullptr, &error);
     auto end = std::chrono::high_resolution_clock::now();
 
     auto creationDuration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
@@ -380,6 +411,8 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
    	{
        	cemuLog_log(LogType::Force, "error creating render pipeline state: {}", error->localizedDescription()->utf8String());
    	}
+    if (!nativeError.empty())
+        cemuLog_log(LogType::Force, "error creating Metal 4 render pipeline state: {}", nativeError);
 
     if (showInOverlay)
 	{
@@ -392,7 +425,7 @@ bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool
 
 	m_pipelineObj.m_pipeline = pipeline;
 
-	return true;
+	return pipeline != nullptr;
 }
 
 void MetalPipelineCompiler::InitFromStateRender(const LatteFetchShader* fetchShader, const LatteDecompilerShader* vertexShader, const MetalAttachmentsInfo& lastUsedAttachmentsInfo, const MetalAttachmentsInfo& activeAttachmentsInfo, const LatteContextRegister& lcr)
