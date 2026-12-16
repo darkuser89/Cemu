@@ -9,6 +9,9 @@
 #include <vector>
 #include <functional>
 
+// Optional request tracing for system compiler failures; no shader sources.
+void Metal4CompilerTrace(const char* operation, const std::string& key, bool capture = false);
+
 class Metal4ArchiveCache : public std::enable_shared_from_this<Metal4ArchiveCache>
 {
 public:
@@ -54,6 +57,8 @@ private:
         std::filesystem::file_time_type modified;
     };
     id<MTLDevice> m_device;
+    id<MTL4Compiler> m_captureCompiler;
+    id<MTL4PipelineDataSetSerializer> m_captureSerializer;
     dispatch_queue_t m_writer;
     Metal4Compiler::CacheOptions m_options;
     std::filesystem::path m_directory;

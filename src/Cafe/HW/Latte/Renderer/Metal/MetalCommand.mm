@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <condition_variable>
+#include <deque>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -25,6 +26,7 @@ bool NeedsDepthPlaneCopy(MTLPixelFormat source, MTLPixelFormat target)
         (source == MTLPixelFormatR16Unorm && target == MTLPixelFormatDepth16Unorm);
 }
 struct Slot;
+struct CompletionOrder;
 }
 struct MetalSubmissionState
 {
@@ -37,6 +39,12 @@ struct MetalSubmissionState
     uint64_t ticket = 0;
     bool native = false;
     bool batchUploads = true;
+    bool serialSubmissions = false;
+    std::shared_ptr<CompletionOrder> completionOrder;
+    // Accessed only under CompletionOrder::mutex after commit.
+    bool gpuFinished = false;
+    NSError* feedbackError = nil;
+    double feedbackStart = 0, feedbackEnd = 0;
     std::atomic_bool committed{false};
     std::atomic<MTL::CommandBufferStatus> status{MTL::CommandBufferStatusNotEnqueued};
     mutable std::mutex mutex;
@@ -48,6 +56,12 @@ struct MetalSubmissionState
 };
 namespace
 {
+struct CompletionOrder
+{
+    std::mutex mutex;
+    std::deque<std::shared_ptr<MetalSubmissionState>> pending;
+    bool draining = false;
+};
 struct Slot
 {
     id<MTL4CommandBuffer> buffer;
@@ -140,6 +154,29 @@ void Complete(const std::shared_ptr<MetalSubmissionState>& state, NSError* error
         for (auto& callback : callbacks) callback();
     }
 }
+void CompleteNative(const std::shared_ptr<MetalSubmissionState>& state, id<MTL4CommitFeedback> feedback)
+{
+    auto order = state->completionOrder;
+    std::unique_lock lock(order->mutex);
+    state->feedbackError = feedback.error;
+    state->feedbackStart = feedback.GPUStartTime;
+    state->feedbackEnd = feedback.GPUEndTime;
+    state->gpuFinished = true;
+    if (order->draining) return;
+    order->draining = true;
+    // GPU feedback may arrive out of order, especially for empty buffers.
+    // Retire a completed prefix so allocator syncpoints and waiting for the
+    // last submission still cover all preceding work, without GPU event stalls.
+    while (!order->pending.empty() && order->pending.front()->gpuFinished)
+    {
+        auto next = std::move(order->pending.front());
+        order->pending.pop_front();
+        lock.unlock();
+        Complete(next, next->feedbackError, next->feedbackStart, next->feedbackEnd);
+        lock.lock();
+    }
+    order->draining = false;
+}
 }
 
 struct MetalCommandQueue::Impl
@@ -152,6 +189,8 @@ struct MetalCommandQueue::Impl
     std::vector<std::shared_ptr<Slot>> slots;
     std::shared_ptr<MetalSubmissionState> last;
     bool batchUploads = true;
+    bool serialSubmissions = false;
+    std::shared_ptr<CompletionOrder> completionOrder = std::make_shared<CompletionOrder>();
 };
 MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m_impl(std::make_unique<Impl>())
 {
@@ -160,11 +199,14 @@ MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m
         m_impl->device = Obj(device);
         // Diagnostic A/B switch; one executable retains the conservative path.
         m_impl->batchUploads = std::getenv("CEMUX_METAL_SERIAL_UPLOADS") == nullptr;
+        m_impl->serialSubmissions = std::getenv("CEMUX_METAL_SERIAL_SUBMISSIONS") != nullptr;
         if (preferNative && [m_impl->device supportsFamily:MTLGPUFamilyMetal4])
             m_impl->native = [m_impl->device newMTL4CommandQueue];
         if (!m_impl->native) m_impl->legacy = [m_impl->device newCommandQueue];
-        m_impl->event = [m_impl->device newSharedEvent];
-        if ((!m_impl->native && !m_impl->legacy) || !m_impl->event)
+        if (!m_impl->native || m_impl->serialSubmissions)
+            m_impl->event = [m_impl->device newSharedEvent];
+        if ((!m_impl->native && !m_impl->legacy) ||
+            ((!m_impl->native || m_impl->serialSubmissions) && !m_impl->event))
             throw std::runtime_error("Metal command queue creation failed");
     }
 }
@@ -190,6 +232,8 @@ MetalSubmission* MetalCommandQueue::NewSubmission()
         state->event = m_impl->event;
         state->native = IsNative();
         state->batchUploads = m_impl->batchUploads;
+        state->serialSubmissions = m_impl->serialSubmissions;
+        state->completionOrder = m_impl->completionOrder;
         state->ticket = ++m_impl->ticket;
         if (state->native)
         {
@@ -217,7 +261,8 @@ MetalSubmission* MetalCommandQueue::NewSubmission()
             slot->completion = state;
             state->slot = slot;
             state->queue = m_impl->native;
-            if (state->ticket > 1) [state->queue waitForEvent:state->event value:state->ticket - 1];
+            if (state->serialSubmissions && state->ticket > 1)
+                [state->queue waitForEvent:state->event value:state->ticket - 1];
             [slot->buffer beginCommandBufferWithAllocator:slot->allocator];
         }
         else
@@ -278,10 +323,18 @@ void MetalSubmission::commit()
         [slot->buffer useResidencySet:slot->residency];
         [slot->buffer endCommandBuffer];
         MTL4CommitOptions* options = [MTL4CommitOptions new];
-        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) { Complete(state, feedback.error, feedback.GPUStartTime, feedback.GPUEndTime); }];
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) { CompleteNative(state, feedback); }];
         id<MTL4CommandBuffer> buffers[] = {slot->buffer};
+        {
+            std::lock_guard lock(state->completionOrder->mutex);
+            state->completionOrder->pending.push_back(state);
+        }
         [state->queue commit:buffers count:1 options:options];
-        [state->queue signalEvent:state->event value:state->ticket];
+        // Every encoder retains its explicit same-queue consumer barrier. The
+        // per-buffer event pair only duplicated those dependencies; keep it as
+        // an opt-in comparison path, not an extra GPU-wide synchronization point.
+        if (state->serialSubmissions)
+            [state->queue signalEvent:state->event value:state->ticket];
         for (id<MTLDrawable> drawable in drawables) { [state->queue signalDrawable:drawable]; [drawable present]; }
     }
     else

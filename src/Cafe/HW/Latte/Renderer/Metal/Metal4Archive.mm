@@ -218,7 +218,9 @@ void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor, const s
             {
                 NSError* error = nil;
                 MTL4PipelineDescriptor* probe = [descriptor copy];
+                Metal4CompilerTrace("archive-begin", key);
                 pipeline = [entry.archive newRenderPipelineStateWithDescriptor:probe error:&error];
+                Metal4CompilerTrace(pipeline ? "archive-end" : "archive-miss", key);
                 if (pipeline) break;
             }
             if (pipeline)
@@ -255,19 +257,26 @@ Metal4ArchiveCache::Lease Metal4ArchiveCache::Acquire(id<MTL4Compiler> fallback,
         QueueWrite(m_active);
         m_active.reset();
     }
-    // At most two capture batches. A slow disk never stalls compilation or
-    // permits unbounded serializers; excess jobs compile without harvesting.
-    if (!m_active && m_batches < 2)
+    // Keep one capture context alive with the cache, including across exports.
+    // Never compile into its serializer while an earlier batch is exporting.
+    // New work uses the base compiler during that interval rather than waiting.
+    if (!m_active && m_batches == 0)
     {
         auto batch = std::make_shared<Batch>();
-        auto serializerDescriptor = [MTL4PipelineDataSetSerializerDescriptor new];
-        serializerDescriptor.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-        batch->serializer = [m_device newPipelineDataSetSerializerWithDescriptor:serializerDescriptor];
-        auto descriptor = [MTL4CompilerDescriptor new];
-        descriptor.label = @"CemuX bounded pipeline capture";
-        descriptor.pipelineDataSetSerializer = batch->serializer;
         NSError* error = nil;
-        batch->compiler = batch->serializer ? [m_device newCompilerWithDescriptor:descriptor error:&error] : nil;
+        if (!m_captureCompiler)
+        {
+            auto serializerDescriptor = [MTL4PipelineDataSetSerializerDescriptor new];
+            serializerDescriptor.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+            m_captureSerializer = [m_device newPipelineDataSetSerializerWithDescriptor:serializerDescriptor];
+            auto descriptor = [MTL4CompilerDescriptor new];
+            descriptor.label = @"CemuX bounded pipeline capture";
+            descriptor.pipelineDataSetSerializer = m_captureSerializer;
+            m_captureCompiler = m_captureSerializer ? [m_device newCompilerWithDescriptor:descriptor error:&error] : nil;
+            if (m_captureCompiler) Metal4CompilerTrace("capture-context-create", m_prefix, true);
+        }
+        batch->serializer = m_captureSerializer;
+        batch->compiler = m_captureCompiler;
         if (batch->compiler)
         {
             m_active = std::move(batch);
@@ -375,16 +384,25 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     // callback or renderer, before serializing/flushing the capture.
     for (id<MTL4CompilerTask> task : batch->tasks)
         [task waitUntilCompleted];
-    batch->tasks.clear();
     const auto temporary = m_directory / (m_prefix + NSUUID.UUID.UUIDString.UTF8String + ".pending");
     NSError* error = nil;
     std::error_code ec;
+    Metal4CompilerTrace("archive-write-begin", std::to_string(batch->submitted), true);
     if (![batch->serializer serializeAsArchiveAndFlushToURL:FileURL(temporary) error:&error])
     {
         Error(error.localizedDescription.UTF8String ?: "Unable to serialize Metal 4 archive");
+        // A failed flush leaves the serializer's data set unspecified. Do not
+        // append more records to it; native base compilation remains available.
+        {
+            std::lock_guard lock(m_mutex);
+            m_enabled = false;
+        }
         fs::remove(temporary, ec);
         return;
     }
+    Metal4CompilerTrace("archive-write-end", std::to_string(batch->submitted), true);
+    // Keep task-owned capture data through serialization, not just its callback.
+    batch->tasks.clear();
     auto size = fs::file_size(temporary, ec);
     if (ec || size > m_options.maxArchiveBytes)
     {

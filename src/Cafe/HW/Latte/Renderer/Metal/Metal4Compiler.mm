@@ -2,9 +2,23 @@
 #include "Metal4Archive.h"
 #include "Metal4CacheKey.h"
 #include <cstdlib>
+#include <cstdio>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+
+void Metal4CompilerTrace(const char* operation, const std::string& key, bool capture)
+{
+    static const char* path = std::getenv("CEMUX_METAL_COMPILER_TRACE");
+    if (!path) return;
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (FILE* file = std::fopen(path, "a"))
+    {
+        std::fprintf(file, "%s\t%s\t%d\n", operation, key.c_str(), capture);
+        std::fclose(file);
+    }
+}
 
 struct Metal4Compiler::Impl
 {
@@ -79,6 +93,8 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
             request->promise.set_value({{}, "Shader source is not valid UTF-8"});
             return future;
         }
+        const std::string identity = request->identity.UTF8String ?: "";
+        Metal4CompilerTrace("library-begin", identity);
         [m_impl->compiler newLibraryWithDescriptor:descriptor completionHandler:^(id<MTLLibrary> library, NSError* error) {
             @autoreleasepool
             {
@@ -90,6 +106,7 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
                 }
                 else
                     result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no shader library";
+                Metal4CompilerTrace(library ? "library-end" : "library-error", identity);
                 request->promise.set_value(std::move(result));
             }
         }];
@@ -159,10 +176,12 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
         auto lease = archives ? archives->Acquire(compiler, key) : Metal4ArchiveCache::Lease{compiler, {}};
         lease.descriptor = descriptor;
         auto self = shared_from_this();
+        Metal4CompilerTrace("pipeline-begin", key, lease.batch != nullptr);
         auto task = [lease.compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil
             completionHandler:^(id<MTLRenderPipelineState> pipeline, NSError* error) {
                 @autoreleasepool
                 {
+                    Metal4CompilerTrace(pipeline ? "pipeline-end" : "pipeline-error", self->key, lease.batch != nullptr);
                     self->Publish(pipeline, error);
                     if (self->archives) self->archives->Complete(lease, pipeline != nil);
                 }
