@@ -3,6 +3,8 @@
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Common/cpu_features.h"
+#include <functional>
+#include <string_view>
 
 std::unordered_set<LatteTexture*> g_allTextures;
 
@@ -58,6 +60,14 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
 	if( hostTexture->texDataPtrHigh == hostTexture->texDataPtrLow )
 	{
 		return 0;
+	}
+	if (hostTexture->format == Latte::E_GX2SURFFMT::R8_UNORM && !hostTexture->isUpdatedOnGPU && !hostTexture->useLightHash)
+	{
+		// CPU-written glyph atlases receive small updates between sampled bytes.
+		// Missing one leaves characters absent until another update triggers a reload.
+		const auto* data = reinterpret_cast<const char*>(memory_getPointerFromPhysicalOffset(hostTexture->texDataPtrLow));
+		const uint64 hash = std::hash<std::string_view>{}(std::string_view(data, hostTexture->texDataPtrHigh - hostTexture->texDataPtrLow));
+		return static_cast<uint32>(hash ^ (hash >> 32));
 	}
 	if (hostTexture->format == Latte::E_GX2SURFFMT::R11_G11_B10_FLOAT)
 	{

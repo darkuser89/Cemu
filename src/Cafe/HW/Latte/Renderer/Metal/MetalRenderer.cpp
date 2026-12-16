@@ -1013,22 +1013,24 @@ void MetalRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, s
     const auto srcInfo = GetMtlPixelFormatInfo(src->format, src->isDepth);
     const auto dstInfo = GetMtlPixelFormatInfo(dst->format, dst->isDepth);
     const bool differentBlockSize = srcInfo.blockTexelSize.x != dstInfo.blockTexelSize.x || srcInfo.blockTexelSize.y != dstInfo.blockTexelSize.y;
-    // Copies between integer texels and compressed blocks reinterpret bytes.
-    // Stage them on the GPU: legacy Metal rejects a direct format-changing
-    // texture copy, and the native copy must not convert the texel values.
+    const bool copyThroughBuffer = differentBlockSize ||
+        (!src->isDepth && !dst->isDepth && mtlSrc->pixelFormat() != mtlDst->pixelFormat());
+    // Aliased color formats and compressed blocks reinterpret bytes. Legacy
+    // Metal rejects direct copies between these formats, while native Metal
+    // may convert their values. Preserve the guest bits through a GPU buffer.
     const size_t blockColumns = (effectiveCopyWidth + srcInfo.blockTexelSize.x - 1) / srcInfo.blockTexelSize.x;
     const size_t blockRows = (effectiveCopyHeight + srcInfo.blockTexelSize.y - 1) / srcInfo.blockTexelSize.y;
     const size_t rowBytes = (blockColumns * srcInfo.bytesPerBlock + 255) & ~size_t(255);
     const size_t imageBytes = rowBytes * blockRows;
-    NS_STACK_SCOPED MTL::Buffer* blockCopyBuffer = differentBlockSize ? m_device->newBuffer(imageBytes * srcDepth_, MTL::ResourceStorageModePrivate) : nullptr;
-    if (differentBlockSize && !blockCopyBuffer)
-        throw std::runtime_error("Unable to allocate Metal compressed block copy buffer");
+    NS_STACK_SCOPED MTL::Buffer* blockCopyBuffer = copyThroughBuffer ? m_device->newBuffer(imageBytes * srcDepth_, MTL::ResourceStorageModePrivate) : nullptr;
+    if (copyThroughBuffer && !blockCopyBuffer)
+        throw std::runtime_error("Unable to allocate Metal texture reinterpretation buffer");
     auto copyRegion = [&](uint32 sourceLayer, uint32 destinationLayer, uint32 sourceZ, uint32 destinationZ, uint32 depth)
     {
         const MTL::Origin sourceOrigin(effectiveSrcX, effectiveSrcY, sourceZ);
         const MTL::Origin destinationOrigin(effectiveDstX, effectiveDstY, destinationZ);
         const MTL::Size sourceSize(effectiveCopyWidth, effectiveCopyHeight, depth);
-        if (!differentBlockSize)
+        if (!copyThroughBuffer)
         {
             blitCommandEncoder->copyFromTexture(mtlSrc, sourceLayer, srcMip, sourceOrigin, sourceSize, mtlDst, destinationLayer, dstMip, destinationOrigin);
             return;
@@ -1071,7 +1073,7 @@ void MetalRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, s
 	}
 
 	// If copying whole textures, we can do a more efficient copy
-    if (!differentBlockSize && effectiveSrcX == 0 && effectiveSrcY == 0 && effectiveDstX == 0 && effectiveDstY == 0 &&
+    if (!copyThroughBuffer && effectiveSrcX == 0 && effectiveSrcY == 0 && effectiveDstX == 0 && effectiveDstY == 0 &&
         srcOffsetZ == 0 && dstOffsetZ == 0 &&
         effectiveCopyWidth == src->GetMipWidth(srcMip) && effectiveCopyHeight == src->GetMipHeight(srcMip) && srcDepth == src->GetMipDepth(srcMip) &&
         effectiveCopyWidth == dst->GetMipWidth(dstMip) && effectiveCopyHeight == dst->GetMipHeight(dstMip) && dstDepth == dst->GetMipDepth(dstMip) &&
