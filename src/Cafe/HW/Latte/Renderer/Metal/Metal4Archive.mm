@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <unordered_map>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -499,6 +500,42 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     {
         auto candidate = m_directory / (m_prefix + std::to_string(slot) + ".metalarc");
         if (!fs::exists(candidate, ec)) { target = candidate; break; }
+    }
+    if (target.empty())
+    {
+        // Prefer a redundant archive over losing the only copy of a pipeline.
+        // Revalidate disk contents under the directory lock: another compiler
+        // may have replaced a slot since this instance loaded it.
+        struct Candidate
+        {
+            fs::path path;
+            std::shared_ptr<const std::vector<std::string>> keys;
+        };
+        std::vector<Candidate> candidates;
+        std::unordered_map<std::string, unsigned> copies;
+        for (const auto& key : keys) ++copies[key];
+        for (auto it = files.rbegin(); it != files.rend(); ++it)
+        {
+            if (!IsOwnFile(it->path)) continue;
+            std::string encoded;
+            if (!Checksum(it->path, m_options.maxArchiveBytes, false, encoded))
+            {
+                target = it->path;
+                break;
+            }
+            auto indexed = DecodeKeys(encoded);
+            for (size_t i = 0; i < indexed->size(); ++i)
+                if (!i || (*indexed)[i] != (*indexed)[i - 1]) ++copies[(*indexed)[i]];
+            candidates.push_back({it->path, std::move(indexed)});
+        }
+        if (target.empty())
+            for (const auto& candidate : candidates)
+                if (std::all_of(candidate.keys->begin(), candidate.keys->end(),
+                    [&](const std::string& key) { return copies.at(key) > 1; }))
+                {
+                    target = candidate.path;
+                    break;
+                }
     }
     if (target.empty())
         for (auto it = files.rbegin(); it != files.rend(); ++it)
