@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <mutex>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -34,6 +36,7 @@ struct MetalSubmissionState
     std::shared_ptr<Slot> slot;
     uint64_t ticket = 0;
     bool native = false;
+    bool batchUploads = true;
     std::atomic_bool committed{false};
     std::atomic<MTL::CommandBufferStatus> status{MTL::CommandBufferStatusNotEnqueued};
     mutable std::mutex mutex;
@@ -41,6 +44,7 @@ struct MetalSubmissionState
     std::vector<std::function<void()>> callbacks;
     std::string error;
     double start = 0, end = 0;
+    MetalSubmission::CopyStatistics copies;
 };
 namespace
 {
@@ -147,12 +151,15 @@ struct MetalCommandQueue::Impl
     uint64_t ticket = 0;
     std::vector<std::shared_ptr<Slot>> slots;
     std::shared_ptr<MetalSubmissionState> last;
+    bool batchUploads = true;
 };
 MetalCommandQueue::MetalCommandQueue(MTL::Device* device, bool preferNative) : m_impl(std::make_unique<Impl>())
 {
     @autoreleasepool
     {
         m_impl->device = Obj(device);
+        // Diagnostic A/B switch; one executable retains the conservative path.
+        m_impl->batchUploads = std::getenv("CEMUX_METAL_SERIAL_UPLOADS") == nullptr;
         if (preferNative && [m_impl->device supportsFamily:MTLGPUFamilyMetal4])
             m_impl->native = [m_impl->device newMTL4CommandQueue];
         if (!m_impl->native) m_impl->legacy = [m_impl->device newCommandQueue];
@@ -182,6 +189,7 @@ MetalSubmission* MetalCommandQueue::NewSubmission()
         state->device = m_impl->device;
         state->event = m_impl->event;
         state->native = IsNative();
+        state->batchUploads = m_impl->batchUploads;
         state->ticket = ++m_impl->ticket;
         if (state->native)
         {
@@ -238,6 +246,7 @@ std::string MetalSubmission::Error() const { std::lock_guard lock(m_state->mutex
 double MetalSubmission::GPUStartTime() const { std::lock_guard lock(m_state->mutex); return m_state->start; }
 double MetalSubmission::GPUEndTime() const { std::lock_guard lock(m_state->mutex); return m_state->end; }
 uint64_t MetalSubmission::Ticket() const { return m_state->ticket; }
+MetalSubmission::CopyStatistics MetalSubmission::GetCopyStatistics() const { return m_state->copies; }
 void MetalSubmission::addCompletedHandler(std::function<void()> handler)
 {
     {
@@ -288,6 +297,9 @@ struct MetalEncoder::Impl
     std::shared_ptr<MetalSubmissionState> state;
     id encoder;
     bool blit = false;
+    id<MTLBuffer> uploadSource;
+    id<MTLBuffer> uploadTarget;
+    size_t uploadEnd = 0;
     id<MTL4ArgumentTable> tables[4];
     uint64_t bases[4][31]{};
     void Keep(id object) { if (state->native) state->slot->Keep(object); }
@@ -311,7 +323,33 @@ struct MetalEncoder::Impl
     }
     void CopyBarrier()
     {
+        uploadSource = nil;
+        uploadTarget = nil;
         if (state->native) [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    void BufferCopyBarrier(id<MTLBuffer> source, id<MTLBuffer> target, size_t offset, size_t length)
+    {
+        ++state->copies.bufferCopies;
+        if (!state->native) return;
+        const bool validEnd = length <= std::numeric_limits<size_t>::max() - offset;
+        if (validEnd && source == uploadSource && target == uploadTarget && offset >= uploadEnd)
+        {
+            uploadEnd = offset + length;
+            ++state->copies.elidedUploadBarriers;
+            return;
+        }
+        CopyBarrier();
+        // Standalone Shared and Private allocations cannot alias. A run of
+        // uploads from the same source into increasing, disjoint target ranges
+        // has neither read-after-write nor write-after-write dependencies.
+        // Heap allocations, buffer chains and all texture copies stay ordered.
+        if (state->batchUploads && blit && validEnd && source.storageMode == MTLStorageModeShared &&
+            target.storageMode == MTLStorageModePrivate && !source.heap && !target.heap)
+        {
+            uploadSource = source;
+            uploadTarget = target;
+            uploadEnd = offset + length;
+        }
     }
 };
 MetalEncoder::MetalEncoder(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
@@ -444,7 +482,7 @@ void MetalEncoder::memoryBarrier(const MTL::Resource* const* resources,size_t co
 // Copy selectors are shared with the legacy blit encoder; the native path uses
 // the compute encoder and explicit dependencies rather than implicit tracking.
 void MetalEncoder::copyFromBuffer(MTL::Buffer* src,size_t so,MTL::Buffer* dst,size_t d,size_t length)
-{ m_impl->Keep(Obj(src));m_impl->Keep(Obj(dst));m_impl->CopyBarrier();[BLIT copyFromBuffer:Obj(src) sourceOffset:so toBuffer:Obj(dst) destinationOffset:d size:length]; }
+{ m_impl->Keep(Obj(src));m_impl->Keep(Obj(dst));m_impl->BufferCopyBarrier(Obj(src),Obj(dst),d,length);[BLIT copyFromBuffer:Obj(src) sourceOffset:so toBuffer:Obj(dst) destinationOffset:d size:length]; }
 void MetalEncoder::copyFromBuffer(MTL::Buffer* src,size_t offset,size_t row,size_t image,MTL::Size size,MTL::Texture* dst,size_t slice,size_t level,MTL::Origin origin,MTL::BlitOption options)
 { m_impl->Keep(Obj(src));m_impl->Keep(Obj(dst));m_impl->CopyBarrier();[BLIT copyFromBuffer:Obj(src) sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:NativeSize(size) toTexture:Obj(dst) destinationSlice:slice destinationLevel:level destinationOrigin:Origin(origin) options:(MTLBlitOption)options]; }
 void MetalEncoder::copyFromTexture(MTL::Texture* src,size_t slice,size_t level,MTL::Origin origin,MTL::Size size,MTL::Buffer* dst,size_t offset,size_t row,size_t image,MTL::BlitOption options)

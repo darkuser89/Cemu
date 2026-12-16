@@ -578,6 +578,7 @@ if(ENABLE_METAL)
         HW/Latte/Renderer/Metal/MetalCommon.h
         HW/Latte/Renderer/Metal/MetalCppImpl.cpp
         HW/Latte/Renderer/Metal/Metal4Compiler.h
+        HW/Latte/Renderer/Metal/Metal4CacheKey.h
         HW/Latte/Renderer/Metal/Metal4Compiler.mm
         HW/Latte/Renderer/Metal/MetalCommand.h
         HW/Latte/Renderer/Metal/MetalCommand.mm

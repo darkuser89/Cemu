@@ -1,5 +1,7 @@
 #include "Metal4Compiler.h"
 #include "Metal4Archive.h"
+#include "Metal4CacheKey.h"
+#include <cstdlib>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -28,7 +30,7 @@ Metal4Compiler::Metal4Compiler(void* device, const CacheOptions& cacheOptions) :
                 m_impl->compiler = [nativeDevice newCompilerWithDescriptor:descriptor error:&error];
                 if (!m_impl->compiler)
                     m_impl->error = error.localizedDescription.UTF8String ?: "Unable to create Metal 4 compiler";
-                else if (!cacheOptions.directory.empty())
+                else if (!cacheOptions.directory.empty() && !std::getenv("CEMUX_METAL_NO_ARCHIVES"))
                     m_impl->archives = std::make_shared<Metal4ArchiveCache>(nativeDevice, cacheOptions);
             }
         }
@@ -56,6 +58,7 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
     {
         std::promise<LibraryResult> promise;
         MTL4LibraryDescriptor* descriptor;
+        NSString* identity;
     };
     auto request = std::make_shared<Request>();
     auto future = request->promise.get_future();
@@ -70,6 +73,7 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
         request->descriptor = descriptor;
         descriptor.source = [[NSString alloc] initWithBytes:source.data() length:source.size() encoding:NSUTF8StringEncoding];
         descriptor.options = (__bridge MTLCompileOptions*)options;
+        request->identity = Metal4CacheKey::Library(source, descriptor.options);
         if (!descriptor.source)
         {
             request->promise.set_value({{}, "Shader source is not valid UTF-8"});
@@ -80,7 +84,10 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
             {
                 LibraryResult result;
                 if (library)
+                {
+                    objc_setAssociatedObject(library, &Metal4CacheKey::libraryIdentity, request->identity, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     result.library = std::shared_ptr<void>((__bridge_retained void*)library, [](void* value) { CFRelease(value); });
+                }
                 else
                     result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no shader library";
                 request->promise.set_value(std::move(result));
@@ -136,6 +143,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
     MTL4PipelineDescriptor* descriptor;
     std::shared_ptr<Metal4ArchiveCache> archives;
     std::shared_ptr<std::promise<Metal4Compiler::PipelineResult>> promise;
+    std::string key;
 
     void Publish(id<MTLRenderPipelineState> pipeline, NSError* error)
     {
@@ -148,7 +156,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
     }
     void Compile()
     {
-        auto lease = archives ? archives->Acquire(compiler) : Metal4ArchiveCache::Lease{compiler, {}};
+        auto lease = archives ? archives->Acquire(compiler, key) : Metal4ArchiveCache::Lease{compiler, {}};
         lease.descriptor = descriptor;
         auto self = shared_from_this();
         auto task = [lease.compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil
@@ -156,7 +164,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
                 @autoreleasepool
                 {
                     self->Publish(pipeline, error);
-                    if (self->archives) self->archives->Complete(lease);
+                    if (self->archives) self->archives->Complete(lease, pipeline != nil);
                 }
             }];
         if (archives) archives->Register(lease, task);
@@ -165,7 +173,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
     {
         if (!archives) { Compile(); return; }
         auto self = shared_from_this();
-        archives->LookupAsync(descriptor, [self](id<MTLRenderPipelineState> pipeline) {
+        archives->LookupAsync(descriptor, key, [self](id<MTLRenderPipelineState> pipeline) {
             if (pipeline) self->Publish(pipeline, nil);
             else self->Compile();
         });
@@ -233,10 +241,11 @@ std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelin
         auto request = std::make_shared<PipelineRequest>();
         request->compiler = m_impl->compiler;
         request->descriptor = nativeDescriptor;
+        request->key = Metal4CacheKey::Pipeline(nativeDescriptor);
         // Capturing vertex-only pipelines can fault in the system compiler's
         // function-key serialization. Keep these on the native base compiler;
         // their pipeline state and execution path remain unchanged.
-        if (archiveEligible) request->archives = m_impl->archives;
+        if (archiveEligible && !request->key.empty()) request->archives = m_impl->archives;
         request->promise = promise;
         request->Start();
     }

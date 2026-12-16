@@ -19,9 +19,29 @@ NSURL* FileURL(const fs::path& path)
     return [NSURL fileURLWithPath:[[NSString alloc] initWithUTF8String:path.c_str()]];
 }
 
-bool Checksum(const fs::path& path, uint64_t limit, bool seal)
+constexpr const char* keyAttribute = "org.cemux.metal4.pipeline-keys-v1";
+struct DirectoryLock
 {
-    constexpr const char* attribute = "org.cemux.metal4.sha256-v1";
+    int file = -1;
+    DirectoryLock(const fs::path& directory, int mode)
+    {
+        file = open((directory / ".cemux-m4.lock").c_str(), O_CREAT | O_RDWR, 0600);
+        if (file >= 0 && flock(file, mode) != 0) { close(file); file = -1; }
+    }
+    ~DirectoryLock() { if (file >= 0) { flock(file, LOCK_UN); close(file); } }
+    explicit operator bool() const { return file >= 0; }
+};
+std::shared_ptr<const std::vector<std::string>> DecodeKeys(const std::string& data)
+{
+    auto keys = std::make_shared<std::vector<std::string>>();
+    for (size_t offset = 0; offset < data.size(); offset += 64)
+        keys->push_back(data.substr(offset, 64));
+    std::sort(keys->begin(), keys->end());
+    return keys;
+}
+bool Checksum(const fs::path& path, uint64_t limit, bool seal, std::string& keys)
+{
+    constexpr const char* attribute = "org.cemux.metal4.sha256-v2";
     const int file = open(path.c_str(), (seal ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
     if (file < 0) return false;
     struct stat status{};
@@ -29,9 +49,22 @@ bool Checksum(const fs::path& path, uint64_t limit, bool seal)
     bool valid = fstat(file, &status) == 0 && S_ISREG(status.st_mode) &&
         status.st_size > 0 && uint64_t(status.st_size) <= limit;
     if (!seal)
+    {
+        auto count = fgetxattr(file, keyAttribute, nullptr, 0, 0, 0);
+        valid = valid && count > 0 && count <= 512 * 64 && count % 64 == 0;
+        if (valid)
+        {
+            keys.resize(count);
+            valid = fgetxattr(file, keyAttribute, keys.data(), keys.size(), 0, 0) == count;
+        }
+    }
+    valid = valid && !keys.empty() && keys.size() <= 512 * 64 && keys.size() % 64 == 0 &&
+        std::all_of(keys.begin(), keys.end(), [](unsigned char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); });
+    if (!seal)
         valid = valid && fgetxattr(file, attribute, expected.data(), expected.size(), 0, 0) == expected.size();
     CC_SHA256_CTX context;
     CC_SHA256_Init(&context);
+    CC_SHA256_Update(&context, keys.data(), CC_LONG(keys.size()));
     unsigned char buffer[16384];
     uint64_t total = 0;
     while (valid)
@@ -46,7 +79,8 @@ bool Checksum(const fs::path& path, uint64_t limit, bool seal)
     CC_SHA256_Final(digest.data(), &context);
     valid = valid && total == uint64_t(status.st_size);
     if (valid)
-        valid = seal ? fsetxattr(file, attribute, digest.data(), digest.size(), 0, 0) == 0 : digest == expected;
+        valid = seal ? fsetxattr(file, keyAttribute, keys.data(), keys.size(), 0, 0) == 0 &&
+            fsetxattr(file, attribute, digest.data(), digest.size(), 0, 0) == 0 : digest == expected;
     close(file);
     return valid;
 }
@@ -78,12 +112,18 @@ Metal4ArchiveCache::Metal4ArchiveCache(id<MTLDevice> device, const Metal4Compile
         systemKey += hex[digest[i] >> 4];
         systemKey += hex[digest[i] & 15];
     }
-    m_prefix = "cemux-m4-v1-" + options.namespaceKey + "-" + systemKey + "-";
+    m_prefix = "cemux-m4-v2-" + options.namespaceKey + "-" + systemKey + "-";
     std::error_code ec;
     fs::create_directories(m_directory, ec);
     if (ec)
     {
         Error("Cannot create Metal 4 archive directory: " + ec.message());
+        return;
+    }
+    DirectoryLock directoryLock(m_directory, LOCK_SH);
+    if (!directoryLock)
+    {
+        Error("Unable to lock Metal 4 archive directory for loading");
         return;
     }
     bool complete;
@@ -100,7 +140,8 @@ Metal4ArchiveCache::Metal4ArchiveCache(id<MTLDevice> device, const Metal4Compile
             continue;
         // The system archive loader can fault on malformed data instead of
         // returning NSError. Only reopen unchanged blobs produced by our writer.
-        if (!Checksum(file.path, m_options.maxArchiveBytes, false))
+        std::string keys;
+        if (!Checksum(file.path, m_options.maxArchiveBytes, false, keys))
         {
             Error("Ignoring unverified or corrupted Metal 4 archive");
             continue;
@@ -109,7 +150,7 @@ Metal4ArchiveCache::Metal4ArchiveCache(id<MTLDevice> device, const Metal4Compile
         auto archive = [device newArchiveWithURL:FileURL(file.path) error:&error];
         if (archive)
         {
-            m_loaded.push_back({file.path, archive});
+            m_loaded.push_back({file.path, archive, DecodeKeys(keys)});
             ++m_statistics.archivesLoaded;
         }
         else
@@ -133,7 +174,7 @@ std::vector<Metal4ArchiveCache::File> Metal4ArchiveCache::Files(bool& complete) 
     {
         const auto& entry = *it;
         auto name = entry.path().filename().string();
-        if (!name.starts_with("cemux-m4-v1-") || entry.path().extension() != ".metalarc" ||
+        if (!name.starts_with("cemux-m4-v") || entry.path().extension() != ".metalarc" ||
             entry.is_symlink(ec) || !entry.is_regular_file(ec))
             continue;
         auto size = entry.file_size(ec);
@@ -154,14 +195,17 @@ void Metal4ArchiveCache::Error(std::string error)
     m_statistics.lastError = std::move(error);
 }
 
-void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor,
+void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor, const std::string& key,
     std::function<void(id<MTLRenderPipelineState>)> completion)
 {
     std::vector<Loaded> loaded;
     {
         std::unique_lock lock(m_mutex);
         m_condition.wait(lock, [&] { return !m_flushing; });
-        loaded = m_loaded;
+        // The native archive factory can fault while probing an absent shader.
+        // Only ask archives that actually captured this exact pipeline identity.
+        for (const auto& entry : m_loaded)
+            if (std::binary_search(entry.keys->begin(), entry.keys->end(), key)) loaded.push_back(entry);
         ++m_lookups;
         if (!loaded.empty()) ++m_statistics.requestsWithArchives;
     }
@@ -196,11 +240,12 @@ void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor,
     else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), lookup);
 }
 
-Metal4ArchiveCache::Lease Metal4ArchiveCache::Acquire(id<MTL4Compiler> fallback)
+Metal4ArchiveCache::Lease Metal4ArchiveCache::Acquire(id<MTL4Compiler> fallback, const std::string& key)
 {
     std::unique_lock lock(m_mutex);
     m_condition.wait(lock, [&] { return !m_flushing; });
     Lease lease{fallback, {}};
+    lease.key = key;
     if (!m_enabled)
         return lease;
     // Archive-only hits have already returned. Compile a miss independently.
@@ -264,7 +309,7 @@ void Metal4ArchiveCache::Register(const Lease& lease, id<MTL4CompilerTask> task)
     ScheduleIdleFlush();
 }
 
-void Metal4ArchiveCache::Complete(const Lease& lease)
+void Metal4ArchiveCache::Complete(const Lease& lease, bool success)
 {
     std::lock_guard lock(m_mutex);
     // Disabled caches return an untracked lease.
@@ -273,6 +318,7 @@ void Metal4ArchiveCache::Complete(const Lease& lease)
         --m_pending;
         if (lease.batch)
         {
+            if (success) lease.batch->keys.push_back(lease.key);
             --lease.batch->pending;
             QueueWrite(lease.batch);
         }
@@ -346,17 +392,21 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
         fs::remove(temporary, ec);
         return;
     }
-    if (!Checksum(temporary, m_options.maxArchiveBytes, true))
+    auto keys = batch->keys;
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    std::string encodedKeys;
+    for (const auto& key : keys) encodedKeys += key;
+    if (!Checksum(temporary, m_options.maxArchiveBytes, true, encodedKeys))
     {
         Error("Unable to seal Metal 4 archive checksum");
         fs::remove(temporary, ec);
         return;
     }
     // Serialize first, then lock only the quota/atomic replacement transaction.
-    const int fileLock = open((m_directory / ".cemux-m4.lock").c_str(), O_CREAT | O_RDWR, 0600);
-    if (fileLock < 0 || flock(fileLock, LOCK_EX) != 0)
+    DirectoryLock directoryLock(m_directory, LOCK_EX);
+    if (!directoryLock)
     {
-        if (fileLock >= 0) close(fileLock);
         Error("Unable to lock Metal 4 archive directory");
         fs::remove(temporary, ec);
         return;
@@ -365,8 +415,6 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     auto files = Files(complete);
     if (!complete)
     {
-        flock(fileLock, LOCK_UN);
-        close(fileLock);
         Error("Unable to enforce Metal 4 archive quota");
         fs::remove(temporary, ec);
         return;
@@ -392,8 +440,6 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
         fs::rename(temporary, target, ec);
     else
         ec = std::make_error_code(std::errc::no_space_on_device);
-    flock(fileLock, LOCK_UN);
-    close(fileLock);
     if (ec)
     {
         Error("Unable to replace Metal 4 archive: " + ec.message());
@@ -407,7 +453,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     if (archive)
     {
         std::erase_if(m_loaded, [&](const Loaded& loaded) { return loaded.path == target; });
-        m_loaded.insert(m_loaded.begin(), {target, archive});
+        m_loaded.insert(m_loaded.begin(), {target, archive, DecodeKeys(encodedKeys)});
         if (m_loaded.size() > 8) m_loaded.resize(8);
     }
     else

@@ -15,6 +15,11 @@ class MetalEncoder;
 class MetalSubmission
 {
 public:
+    struct CopyStatistics
+    {
+        uint64_t bufferCopies = 0;
+        uint64_t elidedUploadBarriers = 0;
+    };
     MetalSubmission* retain();
     void release();
     bool IsNative() const;
@@ -32,6 +37,8 @@ public:
     void presentDrawable(CA::MetalDrawable* drawable);
     void commit();
     uint64_t Ticket() const;
+    // Read on the recording thread, or after observing completed status.
+    CopyStatistics GetCopyStatistics() const;
 private:
     friend class MetalCommandQueue;
     friend class MetalEncoder;

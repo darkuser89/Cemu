@@ -28,6 +28,7 @@ public:
             {
                 m_gpuFile = std::fopen((std::string(path) + ".gpu.csv").c_str(), "w");
                 m_archiveFile = std::fopen((std::string(path) + ".archives.csv").c_str(), "w");
+                m_copyFile = std::fopen((std::string(path) + ".copies.csv").c_str(), "w");
             }
         }
         if (m_traceFile)
@@ -36,6 +37,8 @@ public:
             std::fputs("submission,gpu_start_s,gpu_end_s,duration_ms,success\n", m_gpuFile);
         if (m_archiveFile)
             std::fputs("frame,loaded,written,lookup_requests,hits,failures,disk_bytes\n", m_archiveFile);
+        if (m_copyFile)
+            std::fputs("submission,buffer_copies,elided_upload_barriers\n", m_copyFile);
     }
     ~MetalPerformanceMonitor()
     {
@@ -45,11 +48,19 @@ public:
             std::fclose(m_gpuFile);
         if (m_archiveFile)
             std::fclose(m_archiveFile);
+        if (m_copyFile)
+            std::fclose(m_copyFile);
     }
     MetalPerformanceMonitor(const MetalPerformanceMonitor&) = delete;
     MetalPerformanceMonitor& operator=(const MetalPerformanceMonitor&) = delete;
 
     bool IsTracing() const { return m_traceFile != nullptr; }
+    void RecordCopies(uint64 ticket, uint64 copies, uint64 elided)
+    {
+        if (!m_copyFile) return;
+        fmt::print(m_copyFile, "{},{},{}\n", ticket, copies, elided);
+        std::fflush(m_copyFile);
+    }
     bool ShouldRecordArchiveStatistics() const { return m_archiveFile && m_frame % 30 == 0; }
     void RecordArchiveStatistics(const Metal4Compiler::CacheStatistics& statistics)
     {
@@ -96,6 +107,7 @@ private:
     std::FILE* m_traceFile = nullptr;
     std::FILE* m_gpuFile = nullptr;
     std::FILE* m_archiveFile = nullptr;
+    std::FILE* m_copyFile = nullptr;
     Clock::time_point m_start = Clock::now();
     Clock::time_point m_previous = m_start;
     uint64 m_frame = 0;

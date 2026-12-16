@@ -20,6 +20,7 @@ public:
         uint32_t pending = 0;
         uint32_t registered = 0;
         std::vector<id<MTL4CompilerTask>> tasks;
+        std::vector<std::string> keys;
         bool sealed = false;
         bool queued = false;
     };
@@ -29,12 +30,13 @@ public:
         std::shared_ptr<Batch> batch;
         bool tracked = false;
         MTL4PipelineDescriptor* descriptor = nil;
+        std::string key;
     };
     Metal4ArchiveCache(id<MTLDevice> device, const Metal4Compiler::CacheOptions& options);
-    void LookupAsync(MTL4PipelineDescriptor* descriptor, std::function<void(id<MTLRenderPipelineState>)> completion);
-    Lease Acquire(id<MTL4Compiler> fallback);
+    void LookupAsync(MTL4PipelineDescriptor* descriptor, const std::string& key, std::function<void(id<MTLRenderPipelineState>)> completion);
+    Lease Acquire(id<MTL4Compiler> fallback, const std::string& key);
     void Register(const Lease& lease, id<MTL4CompilerTask> task);
-    void Complete(const Lease& lease);
+    void Complete(const Lease& lease, bool success);
     void Flush();
     Metal4Compiler::CacheStatistics Statistics() const;
 
@@ -43,6 +45,7 @@ private:
     {
         std::filesystem::path path;
         id<MTL4Archive> archive;
+        std::shared_ptr<const std::vector<std::string>> keys;
     };
     struct File
     {

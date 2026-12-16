@@ -2053,7 +2053,11 @@ void MetalRenderer::ProcessFinishedCommandBuffers()
         if (CommandBufferCompleted(commandBuffer))
         {
             if (m_performanceMonitor.IsTracing())
+            {
                 m_performanceMonitor.RecordSubmission(commandBuffer->Ticket(), commandBuffer->GPUStartTime(), commandBuffer->GPUEndTime(), commandBuffer->status() != MTL::CommandBufferStatusError);
+                const auto copies = commandBuffer->GetCopyStatistics();
+                m_performanceMonitor.RecordCopies(commandBuffer->Ticket(), copies.bufferCopies, copies.elidedUploadBarriers);
+            }
             if (commandBuffer->status() == MTL::CommandBufferStatusError)
                 cemuLog_log(LogType::Force, "Metal submission {} failed: {}", commandBuffer->Ticket(), commandBuffer->Error());
             m_memoryManager->CleanupBuffers(commandBuffer);
