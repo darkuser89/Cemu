@@ -176,9 +176,18 @@ uint64 MetalPipelineCache::CalculatePipelineHash(const LatteFetchShader* fetchSh
 	uint32* ctxRegister = lcr.GetRawView();
 
 	if (vertexShader)
-		stateHash += vertexShader->baseHash;
+		stateHash += vertexShader->baseHash + std::rotl<uint64>(vertexShader->auxHash, 17);
 
 	stateHash = std::rotl<uint64>(stateHash, 13);
+
+    // Streamout strides and integer vertex textures can select another library
+    // with the same base program. Geometry libraries must also distinguish PSOs.
+    if (geometryShader)
+    {
+        stateHash += geometryShader->baseHash;
+        stateHash = std::rotl<uint64>(stateHash, 13);
+        stateHash += geometryShader->auxHash;
+    }
 
 	if (pixelShader)
 		stateHash += pixelShader->baseHash + pixelShader->auxHash;
@@ -210,12 +219,8 @@ uint64 MetalPipelineCache::CalculatePipelineHash(const LatteFetchShader* fetchSh
 	}
 
 	// Mesh pipeline
-	const LattePrimitiveMode primitiveMode = static_cast<LattePrimitiveMode>(LatteGPUState.contextRegister[mmVGT_PRIMITIVE_TYPE]);
-    bool isPrimitiveRect = (primitiveMode == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::RECTS);
-
-    bool usesGeometryShader = (geometryShader != nullptr || isPrimitiveRect);
-
-    if (usesGeometryShader)
+    // Cache-loader threads hash restored state, not the live GPU register view.
+    if (UseGeometryShader(lcr, geometryShader != nullptr))
     {
         stateHash += lcr.GetRawView()[mmVGT_PRIMITIVE_TYPE];
         stateHash = std::rotl<uint64>(stateHash, 7);
