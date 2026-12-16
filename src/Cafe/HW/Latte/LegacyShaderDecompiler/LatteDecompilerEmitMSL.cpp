@@ -360,7 +360,10 @@ struct ALUClauseTemporariesState
 				else
 					continue;
 				// track GPR read
-				if ((registerChannelWriteMask[(readGPRIndex * 4 + aluInstruction.sourceOperand[f].chan) / 8] & (1 << ((readGPRIndex * 4 + aluInstruction.sourceOperand[f].chan) % 8))) != 0)
+				// PV/PS can alias a different GPR channel than the encoded
+				// source selector. Preserve the resolved channel before writes.
+				const uint32 readChannelIndex = readGPRIndex * 4 + readGPRChannel;
+				if ((registerChannelWriteMask[readChannelIndex / 8] & (1 << (readChannelIndex % 8))) != 0)
 				{
 					// register is overwritten by previous instruction, a temporary variable is required
 					if (GetTemporaryForGPR(readGPRIndex, readGPRChannel) < 0)
@@ -4061,6 +4064,8 @@ void LatteDecompiler_emitMSLShader(LatteDecompilerShaderContext* shaderContext, 
 
           		// Output is defined as object payload
           		src->add("object_data VertexOut& out = objectPayload.vertexOut[tid];" _CRLF);
+				if (isRectVertexShader)
+					src->add("out = VertexOut{};" _CRLF);
             }
             else
             {
@@ -4070,7 +4075,7 @@ void LatteDecompiler_emitMSLShader(LatteDecompilerShaderContext* shaderContext, 
 		}
 		else if (shader->shaderType == LatteConst::ShaderType::Geometry)
 		{
-		    src->add("GeometryOut out;" _CRLF);
+		    src->add("GeometryOut out{};" _CRLF);
 			// The index of the current vertex that is being emitted
 			src->add("uint vertexIndex = 0;" _CRLF);
 		}
@@ -4078,7 +4083,10 @@ void LatteDecompiler_emitMSLShader(LatteDecompilerShaderContext* shaderContext, 
 
 	if (shader->shaderType == LatteConst::ShaderType::Pixel || (shaderContext->contextRegistersNew->IsRasterizationEnabled() && !usesGeometryShader))
 	{
-	    src->addFmt("{} out;" _CRLF, outputTypeName);
+		if (shader->shaderType == LatteConst::ShaderType::Vertex)
+			src->add("VertexOut out{};" _CRLF);
+		else
+			src->addFmt("{} out;" _CRLF, outputTypeName);
 	}
 
 	// variable definition

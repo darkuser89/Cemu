@@ -89,6 +89,7 @@ static RendererShaderMtl* rectsEmulationGS_generate(MetalRenderer* metalRenderer
 	std::string geometryOutDefinition = "struct GeometryOut {\r\n";
 	geometryOutDefinition += "float4 position [[position]];\r\n";
 	auto parameterMask = vertexShader->outputParameterMask;
+	bool psInputsWritten[GPU7_PS_MAX_INPUTS]{};
 	for (uint32 i = 0; i < 32; i++)
 	{
 		if ((parameterMask & (1 << i)) == 0)
@@ -99,6 +100,7 @@ static RendererShaderMtl* rectsEmulationGS_generate(MetalRenderer* metalRenderer
 		auto psImport = psInputTable.getPSImportBySemanticId(vsSemanticId);
 		if (psImport == nullptr)
 			continue;
+		psInputsWritten[psInputTable.getPSImportLocationBySemanticId(vsSemanticId)] = true;
 
 		// VertexOut
 		vertexOutDefinition += fmt::format("float4 passParameterSem{};\r\n", vsSemanticId);
@@ -111,7 +113,22 @@ static RendererShaderMtl* rectsEmulationGS_generate(MetalRenderer* metalRenderer
             geometryOutDefinition += " [[flat]]";
         if (psImport->isNoPerspective)
 			geometryOutDefinition += " [[center_no_perspective]]";
-        geometryOutDefinition += ";\r\n";
+		geometryOutDefinition += ";\r\n";
+	}
+	// Match _emitVSOutputs exactly, including missing exports. Omitting these
+	// members changes the payload array stride, so the mesh shader reads the
+	// wrong positions for vertices after the first one.
+	for (sint32 i = 0; i < psInputTable.count; ++i)
+	{
+		const auto& input = psInputTable.import[i];
+		if (psInputsWritten[i] || input.semanticId > LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX)
+			continue;
+		vertexOutDefinition += fmt::format("float4 unknown{};\r\n", input.semanticId);
+		const uint32 defaultValue = (latteRegister.GetRawView()[mmSPI_PS_INPUT_CNTL_0 + i] >> 8) & 3;
+		const uint32 xyz = (defaultValue >> 1) & 1;
+		geometryOutDefinition += fmt::format("float4 passParameterSem{} [[user(locn{})]]{}{} = float4({}, {}, {}, {});\r\n",
+			input.semanticId, i, input.isFlat ? " [[flat]]" : "",
+			input.isNoPerspective ? " [[center_no_perspective]]" : "", xyz, xyz, xyz, defaultValue & 1);
 	}
 	vertexOutDefinition += "};\r\n";
 	geometryOutDefinition += "};\r\n";
@@ -319,6 +336,17 @@ void MetalPipelineCompiler::InitFromState(const LatteFetchShader* fetchShader, c
         InitFromStateMesh(fetchShader, lastUsedAttachmentsInfo, activeAttachmentsInfo, lcr);
     else
         InitFromStateRender(fetchShader, vertexShader, lastUsedAttachmentsInfo, activeAttachmentsInfo, lcr);
+
+	// Make native GPU captures identify the translated guest programs.
+	const auto labelText = fmt::format("CemuX VS {:016x}/{:016x} PS {:016x}/{:016x} GS {:016x}/{:016x}",
+		vertexShader ? vertexShader->baseHash : 0, vertexShader ? vertexShader->auxHash : 0,
+		pixelShader ? pixelShader->baseHash : 0, pixelShader ? pixelShader->auxHash : 0,
+		geometryShader ? geometryShader->baseHash : 0, geometryShader ? geometryShader->auxHash : 0);
+	auto label = NS::String::string(labelText.c_str(), NS::UTF8StringEncoding);
+	if (m_usesGeometryShader)
+		static_cast<MTL::MeshRenderPipelineDescriptor*>(m_pipelineDescriptor)->setLabel(label);
+	else
+		static_cast<MTL::RenderPipelineDescriptor*>(m_pipelineDescriptor)->setLabel(label);
 }
 
 bool MetalPipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool showInOverlay)

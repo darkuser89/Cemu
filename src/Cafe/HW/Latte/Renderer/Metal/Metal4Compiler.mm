@@ -4,6 +4,9 @@
 #include "MetalCompileProfile.h"
 #include <cstdlib>
 #include <cstdio>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -21,11 +24,95 @@ void Metal4CompilerTrace(const char* operation, const std::string& key, bool cap
     }
 }
 
+namespace
+{
+// Reuse only exactly keyed source/options on this compiler's device. Weak
+// values follow the renderer's library lifetime without retaining GPU memory.
+// Callbacks own the state, so destroying the compiler cannot strand waiters.
+template<class Result> struct CompileReuse
+{
+    std::mutex mutex;
+    NSMapTable<NSString*, id>* completed = [NSMapTable strongToWeakObjectsMapTable];
+    std::unordered_map<std::string, std::vector<std::promise<Result>>> pending;
+    const size_t maxCompleted;
+    static constexpr size_t maxPending = 128, maxWaiters = 128;
+
+    explicit CompileReuse(size_t limit) : maxCompleted(limit) {}
+
+    template<class Own> bool Try(NSString* identity, const std::string& key, std::promise<Result>& promise,
+        Own own, bool& tracked, const char* hitTrace, const char* joinTrace)
+    {
+        if (key.empty()) return false;
+        std::lock_guard lock(mutex);
+        // Promote the weak value while locked before the last external owner
+        // can disappear; the returned result then owns its native reference.
+        id native = [completed objectForKey:identity];
+        if (native)
+        {
+            promise.set_value(own(native));
+            Metal4CompilerTrace(hitTrace, key);
+            return true;
+        }
+        auto entry = pending.find(key);
+        if (entry != pending.end() && entry->second.size() < maxWaiters)
+        {
+            entry->second.emplace_back(std::move(promise));
+            Metal4CompilerTrace(joinTrace, key);
+            return true;
+        }
+        if (entry == pending.end() && pending.size() < maxPending)
+        {
+            pending.emplace(key, std::vector<std::promise<Result>>{});
+            tracked = true;
+        }
+        return false;
+    }
+
+    void Complete(NSString* identity, const std::string& key, id native, const Result& result)
+    {
+        std::vector<std::promise<Result>> waiters;
+        {
+            std::lock_guard lock(mutex);
+            auto entry = pending.find(key);
+            waiters = std::move(entry->second);
+            pending.erase(entry);
+            if (native)
+            {
+                if (completed.count >= maxCompleted)
+                {
+                    if (NSString* oldest = completed.keyEnumerator.nextObject)
+                        [completed removeObjectForKey:oldest];
+                    else
+                        [completed removeAllObjects];
+                }
+                [completed setObject:native forKey:identity];
+            }
+        }
+        // Failed work fans out too, but remains retryable. Never publish under
+        // the cache lock or retain native objects solely for the cache.
+        for (auto& waiter : waiters) waiter.set_value(result);
+    }
+};
+using LibraryReuse = CompileReuse<Metal4Compiler::LibraryResult>;
+using PipelineReuse = CompileReuse<Metal4Compiler::PipelineResult>;
+
+Metal4Compiler::LibraryResult OwnLibrary(id library)
+{
+    return {std::shared_ptr<void>((__bridge_retained void*)library, [](void* value) { CFRelease(value); }), {}};
+}
+Metal4Compiler::PipelineResult OwnPipeline(id pipeline)
+{
+    return {std::shared_ptr<void>((__bridge_retained void*)pipeline, [](void* value) { CFRelease(value); }), {}};
+}
+}
+
 struct Metal4Compiler::Impl
 {
     id<MTL4Compiler> compiler;
     std::string error;
     std::shared_ptr<Metal4ArchiveCache> archives;
+    std::shared_ptr<LibraryReuse> libraries = std::make_shared<LibraryReuse>(256);
+    std::shared_ptr<PipelineReuse> pipelines = std::make_shared<PipelineReuse>(512);
 };
 
 Metal4Compiler::Metal4Compiler(void* device) : Metal4Compiler(device, CacheOptions{}) {}
@@ -96,6 +183,10 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
             return future;
         }
         const std::string identity = request->identity.UTF8String ?: "";
+        auto reuse = m_impl->libraries;
+        bool tracked = false;
+        if (reuse->Try(request->identity, identity, request->promise, OwnLibrary, tracked, "library-reuse", "library-join"))
+            return future;
         // Explicitly selected local reproductions only: keep normal tracing
         // source-free, and never dump every shader during a compilation burst.
         if (const char* selected = std::getenv("CEMUX_METAL_TRACE_LIBRARY"); selected && !identity.empty() &&
@@ -121,12 +212,13 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
                 if (library)
                 {
                     objc_setAssociatedObject(library, &Metal4CacheKey::libraryIdentity, request->identity, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    result.library = std::shared_ptr<void>((__bridge_retained void*)library, [](void* value) { CFRelease(value); });
+                    result = OwnLibrary(library);
                 }
                 else
                     result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no shader library";
                 Metal4CompilerTrace(library ? "library-end" : "library-error", identity);
                 request->profile.Finish(library != nil);
+                if (tracked) reuse->Complete(request->identity, identity, library, result);
                 request->promise.set_value(std::move(result));
             }
         }];
@@ -184,6 +276,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
     MTL4PipelineDescriptor* descriptor;
     std::shared_ptr<Metal4ArchiveCache> archives;
     std::shared_ptr<std::promise<Metal4Compiler::PipelineResult>> promise;
+    std::shared_ptr<PipelineReuse> reuse;
     std::string key;
     MetalCompileProfile::Operation profile, compileProfile;
 
@@ -191,10 +284,11 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
     {
         Metal4Compiler::PipelineResult result;
         if (pipeline)
-            result.pipeline = std::shared_ptr<void>((__bridge_retained void*)pipeline, [](void* value) { CFRelease(value); });
+            result = OwnPipeline(pipeline);
         else
             result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no render pipeline";
         profile.Finish(pipeline != nil);
+        if (reuse) reuse->Complete([NSString stringWithUTF8String:key.c_str()], key, pipeline, result);
         promise->set_value(std::move(result));
     }
     void Compile()
@@ -307,6 +401,12 @@ std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelin
         request->compiler = m_impl->compiler;
         request->descriptor = nativeDescriptor;
         request->key = Metal4CacheKey::Pipeline(nativeDescriptor);
+        request->promise = promise;
+        bool tracked = false;
+        if (m_impl->pipelines->Try([NSString stringWithUTF8String:request->key.c_str()], request->key,
+            *promise, OwnPipeline, tracked, "pipeline-reuse", "pipeline-join"))
+            return future;
+        if (tracked) request->reuse = m_impl->pipelines;
         request->profile.Start(MetalCompileProfile::Kind::PipelineRequest, request->key);
         if (request->profile.ID())
         {
@@ -334,7 +434,6 @@ std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelin
         // function-key serialization. Keep these on the native base compiler;
         // their pipeline state and execution path remain unchanged.
         if (archiveEligible && !request->key.empty()) request->archives = m_impl->archives;
-        request->promise = promise;
         request->Start();
     }
     return future;

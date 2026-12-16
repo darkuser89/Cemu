@@ -258,7 +258,12 @@ namespace LatteDecompiler
 			if (psInputTable->import[i].semanticId > LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX)
 				continue;
 
-			src->addFmt("float4 unknown{} [[user(locn{})]];" _CRLF, psInputTable->import[i].semanticId, i);
+			// Missing exports use SPI_PS_INPUT_CNTL's default vector. Leaving
+			// these members uninitialized feeds undefined interpolants to Metal.
+			const uint32 defaultValue = (shaderContext->contextRegisters[mmSPI_PS_INPUT_CNTL_0 + i] >> 8) & 3;
+			const uint32 xyz = (defaultValue >> 1) & 1;
+			src->addFmt("float4 unknown{} [[user(locn{})]] = float4({}, {}, {}, {});" _CRLF,
+				psInputTable->import[i].semanticId, i, xyz, xyz, xyz, defaultValue & 1);
 		}
 
 		src->add("};" _CRLF _CRLF);
