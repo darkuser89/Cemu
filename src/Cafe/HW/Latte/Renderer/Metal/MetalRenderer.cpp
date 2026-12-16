@@ -481,7 +481,7 @@ void MetalRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padV
 	if (!m_screenshot_requested && m_screenshot_state == ScreenshotState::None)
 		return;
 
-	if (m_mainLayer.GetDrawable())
+	if (IsPadWindowActive())
 	{
 		// we already took a pad view screenshow and want a main window screenshot
 		if (m_screenshot_state == ScreenshotState::Main && padView)
@@ -513,6 +513,10 @@ void MetalRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padV
 	auto buffer = bufferAllocator.AllocateBufferMemory(size, 1);
 
 	blitCommandEncoder->copyFromTexture(texMtl->GetTexture(), 0, 0, MTL::Origin(0, 0, 0), MTL::Size(width, height, 1), buffer.mtlBuffer, buffer.bufferOffset, bytesPerRow, 0);
+
+	// Shared memory is CPU-visible, but this copy is still only recorded.
+	// Finish the submission before converting or publishing its pixels.
+	Flush(true);
 
 	bool formatValid = true;
 	std::vector<uint8> rgb_data;
