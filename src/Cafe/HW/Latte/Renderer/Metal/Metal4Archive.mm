@@ -1,4 +1,5 @@
 #include "Metal4Archive.h"
+#include "MetalCompileProfile.h"
 #include <algorithm>
 #include <cctype>
 #include <fcntl.h>
@@ -196,7 +197,7 @@ void Metal4ArchiveCache::Error(std::string error)
 }
 
 void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor, const std::string& key,
-    std::function<void(id<MTLRenderPipelineState>)> completion)
+    std::function<void(id<MTLRenderPipelineState>)> completion, uint64_t profileParent)
 {
     std::vector<Loaded> loaded;
     {
@@ -208,6 +209,13 @@ void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor, const s
             if (std::binary_search(entry.keys->begin(), entry.keys->end(), key)) loaded.push_back(entry);
         ++m_lookups;
         if (!loaded.empty()) ++m_statistics.requestsWithArchives;
+    }
+    std::shared_ptr<MetalCompileProfile::Operation> profile;
+    if (MetalCompileProfile::Trace::Get().Enabled())
+    {
+        profile = std::make_shared<MetalCompileProfile::Operation>();
+        profile->Start(MetalCompileProfile::Kind::ArchiveLookup, key);
+        profile->Relate(profileParent, 0, loaded.size());
     }
     auto self = shared_from_this();
     auto lookup = ^{
@@ -228,6 +236,7 @@ void Metal4ArchiveCache::LookupAsync(MTL4PipelineDescriptor* descriptor, const s
                 std::lock_guard lock(self->m_mutex);
                 ++self->m_statistics.archiveHits;
             }
+            if (profile) profile->Finish(pipeline != nil);
             // A miss starts its native compile before dropping the lookup count,
             // so Flush never observes a gap between the two kinds of work.
             completion(pipeline);
@@ -263,6 +272,7 @@ Metal4ArchiveCache::Lease Metal4ArchiveCache::Acquire(id<MTL4Compiler> fallback,
     if (!m_active && m_batches == 0)
     {
         auto batch = std::make_shared<Batch>();
+        batch->profileID = MetalCompileProfile::Trace::Get().NextRequest();
         NSError* error = nil;
         if (!m_captureCompiler)
         {
@@ -379,6 +389,9 @@ void Metal4ArchiveCache::QueueWrite(const std::shared_ptr<Batch>& batch)
 
 void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
 {
+    MetalCompileProfile::Operation profile;
+    profile.Start(MetalCompileProfile::Kind::ArchiveWrite, {}, MetalCompileProfile::Native | MetalCompileProfile::Capture);
+    profile.Relate(batch->profileID, batch->submitted, batch->tasks.size());
     // User callbacks can run before a compiler task finishes its final capture
     // bookkeeping. Wait on the native tasks on this utility queue, never in the
     // callback or renderer, before serializing/flushing the capture.
@@ -398,6 +411,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
             m_enabled = false;
         }
         fs::remove(temporary, ec);
+        profile.Finish(false);
         return;
     }
     Metal4CompilerTrace("archive-write-end", std::to_string(batch->submitted), true);
@@ -408,6 +422,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     {
         Error(ec ? ec.message() : "Metal 4 capture exceeds archive size limit");
         fs::remove(temporary, ec);
+        profile.Finish(false);
         return;
     }
     auto keys = batch->keys;
@@ -419,6 +434,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     {
         Error("Unable to seal Metal 4 archive checksum");
         fs::remove(temporary, ec);
+        profile.Finish(false);
         return;
     }
     // Serialize first, then lock only the quota/atomic replacement transaction.
@@ -427,6 +443,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     {
         Error("Unable to lock Metal 4 archive directory");
         fs::remove(temporary, ec);
+        profile.Finish(false);
         return;
     }
     bool complete;
@@ -435,6 +452,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     {
         Error("Unable to enforce Metal 4 archive quota");
         fs::remove(temporary, ec);
+        profile.Finish(false);
         return;
     }
     fs::path target;
@@ -462,6 +480,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
     {
         Error("Unable to replace Metal 4 archive: " + ec.message());
         fs::remove(temporary, ec);
+        profile.Finish(false);
         return;
     }
     auto archive = [m_device newArchiveWithURL:FileURL(target) error:&error];
@@ -479,6 +498,7 @@ void Metal4ArchiveCache::Write(const std::shared_ptr<Batch>& batch)
         ++m_statistics.failures;
         m_statistics.lastError = error.localizedDescription.UTF8String ?: "Unable to reload Metal 4 archive";
     }
+    profile.Finish(archive != nil);
 }
 
 void Metal4ArchiveCache::Flush()

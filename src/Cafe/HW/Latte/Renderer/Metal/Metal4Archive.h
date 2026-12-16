@@ -26,6 +26,7 @@ public:
         std::vector<std::string> keys;
         bool sealed = false;
         bool queued = false;
+        uint64_t profileID = 0;
     };
     struct Lease
     {
@@ -36,7 +37,8 @@ public:
         std::string key;
     };
     Metal4ArchiveCache(id<MTLDevice> device, const Metal4Compiler::CacheOptions& options);
-    void LookupAsync(MTL4PipelineDescriptor* descriptor, const std::string& key, std::function<void(id<MTLRenderPipelineState>)> completion);
+    void LookupAsync(MTL4PipelineDescriptor* descriptor, const std::string& key,
+        std::function<void(id<MTLRenderPipelineState>)> completion, uint64_t profileParent = 0);
     Lease Acquire(id<MTL4Compiler> fallback, const std::string& key);
     void Register(const Lease& lease, id<MTL4CompilerTask> task);
     void Complete(const Lease& lease, bool success);

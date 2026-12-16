@@ -1,6 +1,7 @@
 #include "Metal4Compiler.h"
 #include "Metal4Archive.h"
 #include "Metal4CacheKey.h"
+#include "MetalCompileProfile.h"
 #include <cstdlib>
 #include <cstdio>
 
@@ -73,6 +74,7 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
         std::promise<LibraryResult> promise;
         MTL4LibraryDescriptor* descriptor;
         NSString* identity;
+        MetalCompileProfile::Operation profile;
     };
     auto request = std::make_shared<Request>();
     auto future = request->promise.get_future();
@@ -94,6 +96,7 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
             return future;
         }
         const std::string identity = request->identity.UTF8String ?: "";
+        request->profile.Start(MetalCompileProfile::Kind::LibraryRequest, identity);
         Metal4CompilerTrace("library-begin", identity);
         [m_impl->compiler newLibraryWithDescriptor:descriptor completionHandler:^(id<MTLLibrary> library, NSError* error) {
             @autoreleasepool
@@ -107,6 +110,7 @@ std::future<Metal4Compiler::LibraryResult> Metal4Compiler::CompileLibraryAsync(s
                 else
                     result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no shader library";
                 Metal4CompilerTrace(library ? "library-end" : "library-error", identity);
+                request->profile.Finish(library != nil);
                 request->promise.set_value(std::move(result));
             }
         }];
@@ -165,6 +169,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
     std::shared_ptr<Metal4ArchiveCache> archives;
     std::shared_ptr<std::promise<Metal4Compiler::PipelineResult>> promise;
     std::string key;
+    MetalCompileProfile::Operation profile, compileProfile;
 
     void Publish(id<MTLRenderPipelineState> pipeline, NSError* error)
     {
@@ -173,12 +178,16 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
             result.pipeline = std::shared_ptr<void>((__bridge_retained void*)pipeline, [](void* value) { CFRelease(value); });
         else
             result.error = error.localizedDescription.UTF8String ?: "Metal 4 returned no render pipeline";
+        profile.Finish(pipeline != nil);
         promise->set_value(std::move(result));
     }
     void Compile()
     {
         auto lease = archives ? archives->Acquire(compiler, key) : Metal4ArchiveCache::Lease{compiler, {}};
         lease.descriptor = descriptor;
+        compileProfile.Start(MetalCompileProfile::Kind::PipelineCompile, key,
+            MetalCompileProfile::Native | (lease.batch ? MetalCompileProfile::Capture : 0));
+        compileProfile.Relate(profile.ID(), lease.batch ? lease.batch->profileID : 0);
         auto self = shared_from_this();
         Metal4CompilerTrace("pipeline-begin", key, lease.batch != nullptr);
         auto task = [lease.compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil
@@ -186,6 +195,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
                 @autoreleasepool
                 {
                     Metal4CompilerTrace(pipeline ? "pipeline-end" : "pipeline-error", self->key, lease.batch != nullptr);
+                    self->compileProfile.Finish(pipeline != nil);
                     self->Publish(pipeline, error);
                     if (self->archives) self->archives->Complete(lease, pipeline != nil);
                 }
@@ -199,7 +209,7 @@ struct PipelineRequest : std::enable_shared_from_this<PipelineRequest>
         archives->LookupAsync(descriptor, key, [self](id<MTLRenderPipelineState> pipeline) {
             if (pipeline) self->Publish(pipeline, nil);
             else self->Compile();
-        });
+        }, profile.ID());
     }
 };
 }
@@ -271,6 +281,29 @@ std::future<Metal4Compiler::PipelineResult> Metal4Compiler::CompileRenderPipelin
         request->compiler = m_impl->compiler;
         request->descriptor = nativeDescriptor;
         request->key = Metal4CacheKey::Pipeline(nativeDescriptor);
+        request->profile.Start(MetalCompileProfile::Kind::PipelineRequest, request->key);
+        if (request->profile.ID())
+        {
+            auto profileLibrary = [&](MetalCompileProfile::Kind stage, MTL4FunctionDescriptor* function) {
+                if (![function isKindOfClass:MTL4LibraryFunctionDescriptor.class]) return;
+                auto library = static_cast<MTL4LibraryFunctionDescriptor*>(function).library;
+                NSString* identity = objc_getAssociatedObject(library, &Metal4CacheKey::libraryIdentity);
+                request->profile.LibraryIdentity(stage, identity.UTF8String ?: "");
+            };
+            if ([nativeDescriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class])
+            {
+                auto mesh = static_cast<MTL4MeshRenderPipelineDescriptor*>(nativeDescriptor);
+                profileLibrary(MetalCompileProfile::Kind::VertexLibrary, mesh.objectFunctionDescriptor);
+                profileLibrary(MetalCompileProfile::Kind::FragmentLibrary, mesh.fragmentFunctionDescriptor);
+                profileLibrary(MetalCompileProfile::Kind::MeshLibrary, mesh.meshFunctionDescriptor);
+            }
+            else
+            {
+                auto regular = static_cast<MTL4RenderPipelineDescriptor*>(nativeDescriptor);
+                profileLibrary(MetalCompileProfile::Kind::VertexLibrary, regular.vertexFunctionDescriptor);
+                profileLibrary(MetalCompileProfile::Kind::FragmentLibrary, regular.fragmentFunctionDescriptor);
+            }
+        }
         // Capturing vertex-only pipelines can fault in the system compiler's
         // function-key serialization. Keep these on the native base compiler;
         // their pipeline state and execution path remain unchanged.

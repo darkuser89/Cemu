@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <string_view>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -14,8 +15,17 @@
 
 namespace MetalCompileProfile
 {
-enum class Kind : uint64_t { ShaderPrepone = 1, ShaderWait, Library, PipelineTotal, PipelineState };
-enum Flags : uint64_t { Native = 1, RenderThread = 2, Loading = 4, GameShader = 8 };
+enum class Kind : uint64_t
+{
+    ShaderPrepone = 1, ShaderWait, Library, PipelineTotal, PipelineState,
+    LibraryRequest, PipelineRequest, ArchiveLookup, PipelineCompile, ArchiveWrite,
+    RequestRelation, VertexLibrary, FragmentLibrary, MeshLibrary
+};
+enum Flags : uint64_t
+{
+    Native = 1, RenderThread = 2, Loading = 4, GameShader = 8,
+    Begin = 16, End = 32, Unsuccessful = 64, Capture = 128, HasIdentity = 256
+};
 
 // Optional, bounded diagnostic. Recording only writes mapped memory; it never
 // opens, formats, flushes or closes a file on a compilation/completion path.
@@ -33,13 +43,16 @@ class Trace
     struct Entry
     {
         std::atomic<uint64_t> committed{0};
-        uint64_t kind, flags, thread, start, duration, base, aux, stage, detail;
+        // Request records use durationOrRequest as their unique ID and the
+        // final four words as a SHA-256 identity (or relation metadata).
+        uint64_t kind, flags, thread, start, durationOrRequest, base, aux, stage, detail;
     };
     static_assert(sizeof(Header) == 64 && sizeof(Entry) == 80);
     static constexpr size_t MappingSize = sizeof(Header) + Capacity * sizeof(Entry);
     void* m_mapping = nullptr;
     Header* m_header = nullptr;
     Entry* m_entries = nullptr;
+    std::atomic<uint64_t> m_nextRequest{1};
 
 public:
     static uint64_t Now()
@@ -76,6 +89,7 @@ public:
     }
     ~Trace() = delete;
     bool Enabled() const { return m_header != nullptr; }
+    uint64_t NextRequest() { return Enabled() ? m_nextRequest.fetch_add(1, std::memory_order_relaxed) : 0; }
     void Record(Kind kind, uint64_t flags, uint64_t start, uint64_t duration,
         uint64_t base, uint64_t aux, uint64_t stage, uint64_t detail)
     {
@@ -90,7 +104,7 @@ public:
         entry.flags = flags;
         entry.thread = Thread();
         entry.start = start - m_header->origin;
-        entry.duration = duration;
+        entry.durationOrRequest = duration;
         entry.base = base;
         entry.aux = aux;
         entry.stage = stage;
@@ -105,6 +119,72 @@ public:
         alignas(Trace) static unsigned char storage[sizeof(Trace)];
         static Trace* const trace = ::new (storage) Trace;
         return *trace;
+    }
+};
+
+// Paired request events include starts, so a process fault need not erase the
+// identity of unfinished work. A dropped end record is not proof of a hang.
+// Explicit Finish only: abandoning a C++ owner must not invent API completion.
+class Operation
+{
+    Trace* m_trace = nullptr;
+    Kind m_kind{};
+    uint64_t m_flags = 0, m_id = 0, m_identity[4]{};
+    std::atomic<bool> m_finished{false};
+
+    static bool Identity(std::string_view key, uint64_t (&words)[4])
+    {
+        if (key.size() != 64) return false;
+        uint64_t parsed[4]{};
+        for (size_t i = 0; i < key.size(); ++i)
+        {
+            const char ch = key[i];
+            const unsigned digit = ch >= '0' && ch <= '9' ? ch - '0' :
+                ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 :
+                ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : 16;
+            if (digit == 16) return false;
+            parsed[i / 16] = (parsed[i / 16] << 4) | digit;
+        }
+        std::memcpy(words, parsed, sizeof(parsed));
+        return true;
+    }
+public:
+    Operation() = default;
+    Operation(const Operation&) = delete;
+    Operation& operator=(const Operation&) = delete;
+    void Start(Kind kind, std::string_view key = {}, uint64_t flags = Native)
+    {
+        if (m_id) return; // A diagnostic operation represents exactly one API request.
+        auto& trace = Trace::Get();
+        if (!trace.Enabled()) return;
+        m_trace = &trace;
+        m_kind = kind;
+        m_id = trace.NextRequest();
+        m_flags = flags | (Identity(key, m_identity) ? HasIdentity : 0);
+        trace.Record(kind, m_flags | Begin, Trace::Now(), m_id,
+            m_identity[0], m_identity[1], m_identity[2], m_identity[3]);
+    }
+    void Finish(bool success)
+    {
+        if (m_trace && !m_finished.exchange(true, std::memory_order_relaxed))
+            m_trace->Record(m_kind, m_flags | End | (success ? 0 : Unsuccessful), Trace::Now(), m_id,
+                m_identity[0], m_identity[1], m_identity[2], m_identity[3]);
+    }
+    uint64_t ID() const { return m_id; }
+    void Relate(uint64_t parent, uint64_t batch = 0, uint64_t count = 0)
+    {
+        if (m_trace)
+            m_trace->Record(Kind::RequestRelation, Native, Trace::Now(), m_id, parent, batch, count, 0);
+    }
+    void LibraryIdentity(Kind stage, std::string_view key)
+    {
+        uint64_t words[4]{};
+        if (m_trace)
+        {
+            const bool known = Identity(key, words);
+            m_trace->Record(stage, Native | (known ? HasIdentity : 0), Trace::Now(), m_id,
+                words[0], words[1], words[2], words[3]);
+        }
     }
 };
 
